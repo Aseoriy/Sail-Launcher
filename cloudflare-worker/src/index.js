@@ -1,4 +1,4 @@
-import { accountUpload, hubUpload, HttpError, requireUuid } from './validation.js';
+import { accountUpload, deviceStamp, hubUpload, HttpError, requireUuid } from './validation.js';
 import { authenticate, rpc, selectRows, serviceWrite } from './supabase.js';
 import { bytesToBase64, deleteKeys, hexToBase64, presign, purgePrefix } from './r2.js';
 
@@ -119,7 +119,22 @@ async function completeAccount(request, env, user, reservationId) {
   if (deleted.length) {
     await rpc(env, 'mark_sail_objects_deleted', { p_user_id: user.id, p_object_keys: deleted });
   }
+  await stampUploadDevice(env, user, reservation.object_key, deviceStamp(body.device));
   return result;
+}
+
+// Records which device uploaded this version (shown in the save conflict dialog). Best effort: the upload
+// has already committed, and the columns may not exist until the 6.1.0 migration is applied.
+async function stampUploadDevice(env, user, objectKey, stamp) {
+  if (!stamp || !objectKey) return;
+  try {
+    await serviceWrite(env, 'sync_artifact_objects', {
+      method: 'PATCH',
+      query: `user_id=eq.${user.id}&object_key=eq.${encodeURIComponent(objectKey)}`,
+      body: stamp,
+      prefer: 'return=minimal'
+    });
+  } catch (_) { /* The version is saved either way; it just shows no device name. */ }
 }
 
 async function accountDownload(request, env, user, artifactId) {
@@ -149,11 +164,15 @@ async function accountDownload(request, env, user, artifactId) {
 
 async function accountVersions(env, user, artifactId) {
   requireUuid(artifactId, 'Artifact ID');
-  return selectRows(
-    env,
-    'sync_artifact_objects',
-    `select=id,artifact_id,revision,size_bytes,content_type,sha256,state,created_at&user_id=eq.${user.id}&artifact_id=eq.${artifactId}&deleted_at=is.null&order=revision.desc`
-  );
+  const query = columns => `select=${columns}&user_id=eq.${user.id}&artifact_id=eq.${artifactId}&deleted_at=is.null&order=revision.desc`;
+  const base = 'id,artifact_id,revision,size_bytes,content_type,sha256,state,created_at';
+  try {
+    return await selectRows(env, 'sync_artifact_objects', query(`${base},device_name`));
+  } catch (error) {
+    // Before the 6.1.0 migration there is no device_name column: list the versions without it.
+    if (!(error instanceof HttpError)) throw error;
+    return selectRows(env, 'sync_artifact_objects', query(base));
+  }
 }
 
 async function accountFiles(env, user) {

@@ -70,6 +70,11 @@ html & { background: #161518 !important; }
 #gpPlayBtn:hover { background: var(--sl-accent-2) !important; }
 .gp-action-bar > button.outline { border-radius: 10px !important; }
 .gp-expandable, .gp-info-box { border-radius: var(--dusk-radius) !important; background: #1e1d21 !important; border: 0 !important; }
+/* Sail's stats strip (6.1+): soft corners, no outline, the same charcoal as the boxes below it. */
+.gp-stats { border-radius: var(--dusk-radius) !important; border: 0 !important; background: #161518 !important; gap: 2px; }
+.gp-stat { background: #1e1d21 !important; }
+.gp-stat-label { color: var(--sl-muted); opacity: 1; }
+.gp-stat-bar > span { background: var(--sl-accent) !important; }
 
 /* ---- Dialogs and menus ---- */
 .modal-content { border-radius: 16px !important; }

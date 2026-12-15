@@ -29,7 +29,10 @@ function showProtonInstallation({ document, gameId, invoke, available, getReques
             const detection = { detected: 'Detected', 'not-detected': 'Not detected', unknown: 'Check unavailable' }[item.detection] || 'Check unavailable';
             text.textContent = `${item.label}${item.recommended ? ' · Suggested' : ''} · ${detection} · ${(item.size / 1024 ** 2).toFixed(1)} MB`;
             row.title = `${item.version}${item.detectedVersion ? `; installed ${item.detectedVersion}` : ''}. ${(item.reasons || []).join(' ')} ${item.reason || ''} ${item.legacy ? 'Legacy runtime; Microsoft support has ended. ' : ''}${item.infoUrl}`;
-            row.appendChild(box); row.appendChild(text); onlineList.appendChild(row); rows.push({ box, item });
+            // Sail hides bare checkboxes; the switch next to it is what shows and takes the click.
+            const toggle = document.createElement('span'); toggle.className = 'toggle-switch';
+            row.className = 'toggle-label';
+            row.appendChild(box); row.appendChild(toggle); row.appendChild(text); onlineList.appendChild(row); rows.push({ box, item });
         }
     }
     function renderGuidance(result) {

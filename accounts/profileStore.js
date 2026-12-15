@@ -547,7 +547,8 @@ class ProfileStore {
         this.migrationRoot = path.join(this.userDataPath, 'SailGateAMigration');
         this.journalPath = path.join(this.migrationRoot, 'journal.json');
         this.state = null;
-        this.pinFailures = new Map();
+        // Failed PIN attempts per profile. Kept on disk (this PC only) so restarting Sail does not reset the lockout.
+        this.pinFailures = null;
         this.migrationReady = false;
         this.faultInjector = typeof options.faultInjector === 'function' ? options.faultInjector : () => {};
         this.capabilityStore = null;
@@ -571,6 +572,10 @@ class ProfileStore {
     }
 
     atomicWrite(destination, value) {
+        // Most saves change one file (a favorite, a setting); leave the others alone instead of rewriting and syncing them.
+        try {
+            if (fs.readFileSync(destination, 'utf8') === `${JSON.stringify(value, null, 2)}\n`) return;
+        } catch (_) { /* Not written yet, or unreadable: write it. */ }
         durableWriteJson(destination, value);
     }
 
@@ -951,11 +956,11 @@ class ProfileStore {
     }
 
     verifyPortableStore(root = this.root, state = this.state) {
+        // assembleControlPlane already validated it; read that back once and check it comes out the same.
         const artifact = this.assembleControlPlane(root, state);
-        const serialized = serializePortableArtifact(artifact);
-        const independentlyRead = JSON.parse(serialized);
-        const verified = validatePortableArtifact(independentlyRead);
-        if (serializePortableArtifact(verified) !== serialized) fail('SAIL_PROFILE_INVALID', 'Portable profile verification was not stable.');
+        const serialized = JSON.stringify(artifact, null, 2);
+        const verified = validatePortableArtifact(JSON.parse(serialized));
+        if (JSON.stringify(verified, null, 2) !== serialized) fail('SAIL_PROFILE_INVALID', 'Portable profile verification was not stable.');
         return verified;
     }
 
@@ -1631,7 +1636,7 @@ class ProfileStore {
             if (!unlock.success) fail('SAIL_PROFILE_PIN_INVALID', 'Enter the correct profile PIN before deleting it.');
         }
         this.state.profiles.splice(index, 1);
-        this.pinFailures.delete(profileId);
+        if (this.loadPinFailures().delete(profileId)) this.savePinFailures();
         fsExtra.removeSync(this.profilePath(profileId));
         if (this.state.activeProfileId === profileId) {
             const next = this.state.profiles[Math.min(index, this.state.profiles.length - 1)];
@@ -1660,19 +1665,49 @@ class ProfileStore {
         return this.getState();
     }
 
+    pinFailurePath() {
+        // Outside SailProfiles, so profile migrations and their file manifests never see it.
+        return path.join(this.userDataPath, 'profile-pin-lockout.json');
+    }
+
+    loadPinFailures() {
+        if (this.pinFailures) return this.pinFailures;
+        this.pinFailures = new Map();
+        try {
+            const saved = JSON.parse(fs.readFileSync(this.pinFailurePath(), 'utf8'));
+            for (const [profileId, value] of Object.entries(saved && saved.failures || {})) {
+                const attempts = Number(value && value.attempts), retryAt = Number(value && value.retryAt);
+                if (Number.isSafeInteger(attempts) && attempts > 0 && attempts < 1e6 && Number.isFinite(retryAt) && retryAt >= 0) {
+                    this.pinFailures.set(profileId, { attempts, retryAt });
+                }
+            }
+        } catch (_) { /* None recorded yet. */ }
+        return this.pinFailures;
+    }
+
+    savePinFailures() {
+        try {
+            this.atomicWrite(this.pinFailurePath(), { schemaVersion: 1, failures: Object.fromEntries(this.loadPinFailures()) });
+        } catch (error) {
+            console.warn('Could not record failed PIN attempts:', error && error.message);
+        }
+    }
+
     unlockProfile(profileId, pin) {
         this.ensureReady();
+        this.loadPinFailures();
         const profile = this.state.profiles.find(item => item.id === profileId);
         if (!profile) fail('SAIL_PROFILE_NOT_FOUND', 'Launcher profile was not found.');
         const failure = this.pinFailures.get(profileId);
         if (failure && failure.retryAt > Date.now()) return { success: false, retryAfterMs: failure.retryAt - Date.now() };
         if (verifyPin(pin, profile)) {
-            this.pinFailures.delete(profileId);
+            if (this.pinFailures.delete(profileId)) this.savePinFailures();
             return { success: true };
         }
         const attempts = (failure ? failure.attempts : 0) + 1;
         const retryAt = attempts >= 5 ? Date.now() + Math.min(300000, 1000 * (2 ** (attempts - 5))) : 0;
         this.pinFailures.set(profileId, { attempts, retryAt });
+        this.savePinFailures();
         return { success: false, retryAfterMs: Math.max(0, retryAt - Date.now()) };
     }
 
@@ -2045,6 +2080,31 @@ class ProfileStore {
             state: this.getState(),
             snapshot: this.loadActiveSnapshot()
         };
+    }
+
+    // A library game with this exact name that has no install folder or launch setup on this PC
+    // (typically the same game synced from another PC). Finishing a download's setup attaches the
+    // download to it instead of adding a second copy. More than one such game: none is picked.
+    uninstalledGameNamed(name) {
+        this.ensureReady();
+        const wanted = String(name || '').trim().toLowerCase();
+        if (!wanted) return null;
+        const matches = this.loadActiveSnapshot().myGames.filter(game => String(game && game.name || '').trim().toLowerCase() === wanted).filter(game => {
+            const scope = this.authorityScope(game.id);
+            return !this.capabilityStore.latest('filesystem', scope, item => item.details && item.details.kind === 'game-install')
+                && !this.capabilityStore.latest('execution', scope);
+        });
+        return matches.length === 1 ? String(matches[0].id) : null;
+    }
+
+    // Links a downloaded game folder on this PC to a game that is already in the library.
+    attachDownloadedFolder(gameId, folderPath) {
+        const scope = this.authorityScope(gameId);
+        if (typeof folderPath !== 'string' || !path.isAbsolute(folderPath) || !fs.existsSync(folderPath)) fail('SAIL_PROFILE_INVALID', 'The downloaded game folder is missing.');
+        const folder = path.normalize(folderPath);
+        const uninstall = this.capabilityStore.adoptTrustedLocalFilesystem(scope, 'game-install', folder, '', 'download-result');
+        const location = this.capabilityStore.createDirectoryCapability(scope, folder, 'folder-open', { source: 'download-result' });
+        return { gameId: scope.gameId, uninstall, location, state: this.getState(), snapshot: this.loadActiveSnapshot() };
     }
 
     registerDownloadedGameProposal(input = {}) {

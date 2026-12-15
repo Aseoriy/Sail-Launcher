@@ -15,8 +15,9 @@ async function responseBody(response) {
 }
 
 class SailCloudClient {
-    constructor({ getAccessToken, apiOrigin = SAIL_CLOUD_API }) {
+    constructor({ getAccessToken, apiOrigin = SAIL_CLOUD_API, getDevice = null }) {
         this.getAccessToken = getAccessToken;
+        this.getDevice = getDevice;
         this.apiOrigin = apiOrigin.replace(/\/+$/, '');
         this.inFlight = new Map();
     }
@@ -93,12 +94,20 @@ class SailCloudClient {
             if (!upload.ok) throw new Error(`R2 upload failed (${upload.status}).`);
             return await this.request(`/v1/account-storage/uploads/${reservation.reservation_id}/complete`, {
                 method: 'POST',
-                body: { sha256: digest }
+                body: { sha256: digest, ...this.deviceStamp() }
             });
         } catch (error) {
             error.reservationId = reservation.reservation_id;
             throw error;
         }
+    }
+
+    // Which PC made the upload, so other PCs can name it in the save conflict dialog.
+    deviceStamp() {
+        try {
+            const device = typeof this.getDevice === 'function' ? this.getDevice() : null;
+            return device && device.key ? { device: { key: device.key, name: device.name } } : {};
+        } catch (_) { return {}; }
     }
 
     uploadJson(payload, value) {

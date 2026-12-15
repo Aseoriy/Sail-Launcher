@@ -10,7 +10,7 @@ function progressText(row) {
     return Number.isSafeInteger(row.totalBytes) && row.totalBytes > 0
         ? `${formatBytes(row.downloadedBytes)} of ${formatBytes(row.totalBytes)}` : `${formatBytes(row.downloadedBytes)} downloaded`;
 }
-function installLinuxDownloads({ document, ipc, invoke, ready, onChanged, notice, getRuntimeId, getScope, onImport, onResume = null }) {
+function installLinuxDownloads({ document, ipc, invoke, ready, onChanged, notice, getRuntimeId, getScope, onImport, onResume = null, chooseRemoval = null }) {
     const states = new Map(); let available = false, timer = null, refreshing = false, configuring = false;
     const panel = document.getElementById('linuxDownloadedGamePanel'), button = document.getElementById('configureLinuxDownloadedGame');
     const status = document.getElementById('linuxDownloadedGameStatus'), imports = document.getElementById('importLinuxGameArchive');
@@ -68,7 +68,17 @@ function installLinuxDownloads({ document, ipc, invoke, ready, onChanged, notice
                     if (row.canAdopt) {
                         const finish = document.createElement('button'); finish.className = 'outline'; finish.textContent = 'Finish setup';
                         finish.onclick = async () => { finish.disabled = true; try { const result = await invoke('linux-download-adopt', { id: row.id }); await onChanged(result); await refresh(); } catch (error) { notice(error.message); } finally { finish.disabled = false; } };
-                        item.append(finish);
+                        // A finished download you don't want in the library: drop it from this list,
+                        // keeping its files, or delete them too.
+                        const dismiss = document.createElement('button'); dismiss.className = 'outline'; dismiss.textContent = 'Remove';
+                        dismiss.onclick = async () => {
+                            const choice = chooseRemoval ? await chooseRemoval(row) : 'keep';
+                            if (choice !== 'keep' && choice !== 'delete') return;
+                            dismiss.disabled = true;
+                            try { await invoke('linux-download-discard', { id: row.id, deleteFiles: choice === 'delete' }); await refresh(); }
+                            catch (error) { dismiss.disabled = false; notice(error.message); }
+                        };
+                        item.append(finish, dismiss);
                     }
                     retained.append(item);
                 }

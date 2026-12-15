@@ -42,7 +42,9 @@
     function choiceIcon(name) {
         const icons = {
             file: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"></path><path d="M14 2v6h6M8 13h8M8 17h6"></path></svg>',
-            folder: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a3 3 0 0 1-3 3H5a2 2 0 0 1-2-2Z"></path><path d="M3 9h18"></path></svg>'
+            folder: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a3 3 0 0 1-3 3H5a2 2 0 0 1-2-2Z"></path><path d="M3 9h18"></path></svg>',
+            pc: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>',
+            cloud: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a5 5 0 0 1-.6-9.96A6 6 0 0 1 18 9a4.5 4.5 0 0 1-.5 9Z"></path></svg>'
         };
         return icons[name] || icons.file;
     }
@@ -155,13 +157,14 @@
             settled = true;
             document.removeEventListener('keydown', onKey, true);
             layer.classList.add('is-closing');
+            if (activeDialog === dialogState) activeDialog = null;
+            // Answer straight away so the action starts while the dialog fades; the next dialog waits for the fade.
+            request.resolve(value);
             setTimeout(() => {
                 layer.remove();
                 active = false;
-                if (activeDialog === dialogState) activeDialog = null;
-                request.resolve(value);
                 runNext();
-            }, 170);
+            }, 120);
         };
         dialogState.finish = finish;
         const accept = () => finish(kind === 'prompt' ? input.value : true);
@@ -216,6 +219,99 @@
         const [request] = queue.splice(queuedIndex, 1);
         request.resolve(true);
         return true;
+    };
+
+    // A right-click menu drawn by Sail itself. The system menu took a moment to open on Linux and ignored the theme.
+    // items: [{ label, run, danger, disabled }] with null for a divider. Returns a function that closes it.
+    let closeContextMenu = null;
+    window.sailContextMenu = (items, position = {}) => {
+        if (closeContextMenu) closeContextMenu();
+        const menu = document.createElement('div');
+        menu.className = 'sail-context-menu';
+        menu.id = 'sailContextMenu';
+        menu.setAttribute('role', 'menu');
+        menu.tabIndex = -1;
+        const buttons = [];
+        (Array.isArray(items) ? items : []).forEach(item => {
+            if (!item) {
+                if (menu.lastChild && !menu.lastChild.classList.contains('sail-context-divider')) {
+                    const divider = document.createElement('div');
+                    divider.className = 'sail-context-divider';
+                    divider.setAttribute('role', 'separator');
+                    menu.appendChild(divider);
+                }
+                return;
+            }
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = `sail-context-item sail-own-hover${item.danger ? ' is-danger' : ''}`;
+            button.setAttribute('role', 'menuitem');
+            button.textContent = String(item.label || '');
+            button.disabled = !!item.disabled;
+            button.addEventListener('click', () => {
+                close();
+                try { item.run(); } catch (error) { console.error('Menu action failed:', error); }
+            });
+            menu.appendChild(button);
+            buttons.push(button);
+        });
+        if (menu.lastChild && menu.lastChild.classList.contains('sail-context-divider')) menu.lastChild.remove();
+        if (!buttons.length) return () => {};
+        document.body.appendChild(menu);
+
+        // Opens at the pointer, or under the element it belongs to, and is kept inside the window.
+        const box = menu.getBoundingClientRect();
+        const anchor = position.anchor && position.anchor.getBoundingClientRect ? position.anchor.getBoundingClientRect() : null;
+        let left = Number.isFinite(position.x) ? position.x : anchor ? anchor.left : 0;
+        let top = Number.isFinite(position.y) ? position.y : anchor ? anchor.bottom : 0;
+        if (left + box.width > window.innerWidth - 6) left = Math.max(6, window.innerWidth - box.width - 6);
+        if (top + box.height > window.innerHeight - 6) top = Math.max(6, (Number.isFinite(position.y) ? position.y : anchor ? anchor.top : top) - box.height);
+        menu.style.left = `${Math.round(left)}px`;
+        menu.style.top = `${Math.round(top)}px`;
+
+        const returnFocus = document.activeElement;
+        const enabled = () => buttons.filter(button => !button.disabled);
+        const move = step => {
+            const list = enabled();
+            if (!list.length) return;
+            const index = list.indexOf(document.activeElement);
+            list[(index + step + list.length) % list.length].focus();
+        };
+        const onKey = event => {
+            if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(true); }
+            else if (event.key === 'ArrowDown') { event.preventDefault(); move(1); }
+            else if (event.key === 'ArrowUp') { event.preventDefault(); move(-1); }
+            else if (event.key === 'Home') { event.preventDefault(); const list = enabled(); if (list.length) list[0].focus(); }
+            else if (event.key === 'End') { event.preventDefault(); const list = enabled(); if (list.length) list[list.length - 1].focus(); }
+            else if (event.key === 'Tab') close(true);
+        };
+        const onPointer = event => { if (!menu.contains(event.target)) close(); };
+        const onAway = () => close();
+        const onScroll = event => { if (!menu.contains(event.target)) close(); };
+        let closed = false;
+        function close(restoreFocus = false) {
+            if (closed) return;
+            closed = true;
+            if (closeContextMenu === close) closeContextMenu = null;
+            document.removeEventListener('mousedown', onPointer, true);
+            document.removeEventListener('contextmenu', onPointer, true);
+            document.removeEventListener('keydown', onKey, true);
+            document.removeEventListener('scroll', onScroll, true);
+            window.removeEventListener('blur', onAway);
+            window.removeEventListener('resize', onAway);
+            menu.remove();
+            if (restoreFocus && returnFocus && returnFocus.isConnected && typeof returnFocus.focus === 'function') returnFocus.focus();
+        }
+        closeContextMenu = close;
+        document.addEventListener('mousedown', onPointer, true);
+        document.addEventListener('contextmenu', onPointer, true);
+        document.addEventListener('keydown', onKey, true);
+        document.addEventListener('scroll', onScroll, true);
+        window.addEventListener('blur', onAway);
+        window.addEventListener('resize', onAway);
+        // Opened from the keyboard (menu key or Shift+F10), the first entry takes focus right away.
+        if (position.keyboard) enabled()[0]?.focus(); else menu.focus({ preventScroll: true });
+        return close;
     };
 
     // Route legacy alerts through the themed system. Confirmation call sites use

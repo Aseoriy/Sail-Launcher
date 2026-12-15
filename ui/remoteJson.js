@@ -6,6 +6,9 @@ function createRemoteDataClient(ipcRenderer) {
     }
 
     const inFlight = new Map();
+    const appDetailsCache = new Map();
+    const APP_DETAILS_TTL_MS = 30 * 60 * 1000;
+    const APP_DETAILS_LIMIT = 60;
 
     async function invoke(payload) {
         const result = await ipcRenderer.invoke('remote-data', payload);
@@ -37,8 +40,16 @@ function createRemoteDataClient(ipcRenderer) {
         async getSteamPlayerSummaries(apiKey, steamIds) {
             return (await invoke({ operation: 'steam.playerSummaries', apiKey, steamIds })).data;
         },
+        // Game pages ask for this every time one opens; a recent answer is reused so going back to a game is instant.
         async getSteamAppDetails(appId, language) {
-            return (await invoke({ operation: 'steam.appDetails', appId, language })).data;
+            const key = `${appId}\n${language || ''}`;
+            const cached = appDetailsCache.get(key);
+            if (cached && Date.now() - cached.at < APP_DETAILS_TTL_MS) return cached.data;
+            const data = (await invokeCoalesced(`steam.appDetails\n${key}`, { operation: 'steam.appDetails', appId, language })).data;
+            appDetailsCache.delete(key);
+            appDetailsCache.set(key, { at: Date.now(), data });
+            if (appDetailsCache.size > APP_DETAILS_LIMIT) appDetailsCache.delete(appDetailsCache.keys().next().value);
+            return data;
         },
         async searchSteamStore(query) {
             return (await invoke({ operation: 'steam.storeSearch', query })).data;

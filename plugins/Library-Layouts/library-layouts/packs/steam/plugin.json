@@ -1,7 +1,7 @@
 {
     "id": "aseoriy.steam-layout",
     "name": "Steam",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "author": "Aseoriy",
     "description": "Sail laid out like Steam's library: a menu bar and big page tabs on top, your games listed on the left, tall covers, a recent games shelf and a hero game page.",
     "type": "layout",

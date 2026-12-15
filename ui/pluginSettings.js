@@ -8,11 +8,37 @@
 //     "options": [{ "value": "menu", "label": "In the menu bar" }, { "value": "header", "label": "On the page" }] }
 //   { "id": "count",   "type": "number", "label": "Games shown", "default": 5, "min": 1, "max": 10, "step": 1, "slider": true }
 //   { "id": "name",    "type": "text",   "label": "Nickname", "default": "", "maxLength": 40 }
+//   { "id": "picture", "type": "image",  "label": "Background image", "default": "" }   (6.1.0: a path or https link, with Browse…)
+//   { "id": "tint",    "type": "color",  "label": "Tint", "default": "" }   (6.1.0: '' or #rrggbb, with a color wheel;
+//     "beside": "<id of a toggle>" puts the wheel in that toggle's row instead of a row of its own)
 //   { "type": "heading", "label": "Appearance" }
 
-const TYPES = new Set(['toggle', 'select', 'number', 'text', 'heading']);
+const TYPES = new Set(['toggle', 'select', 'number', 'text', 'image', 'color', 'heading']);
 const ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
-const LIMITS = { fields: 64, options: 50, label: 120, description: 400, text: 500, optionValue: 80 };
+const LIMITS = { fields: 64, options: 50, label: 120, description: 400, text: 500, optionValue: 80, image: 2000 };
+const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'bmp'];
+// With "media": "any" an image setting's Browse also offers videos.
+const VIDEO_EXTENSIONS = ['mp4', 'webm', 'mov', 'm4v', 'ogv', 'mkv'];
+
+// An image setting holds a local file path or an https link. Quotes from Windows' "Copy as path" are dropped;
+// anything else becomes ''. Whether the file exists is the plugin's business (it may be on a drive that is away).
+function imageValue(value) {
+    if (typeof value !== 'string') return '';
+    const clean = value.trim().replace(/^"(.*)"$/s, '$1').trim();
+    if (!clean || clean.length > LIMITS.image || /[\u0000-\u001f]/.test(clean)) return '';
+    if (/^https:\/\//i.test(clean)) return clean;
+    if (/^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(clean)) return clean;
+    return '';
+}
+
+// A color setting holds '' (none chosen) or a #rrggbb color, lower case.
+function colorValue(value) {
+    if (typeof value !== 'string') return '';
+    const clean = value.trim().toLowerCase();
+    if (/^#[0-9a-f]{6}$/.test(clean)) return clean;
+    if (/^#[0-9a-f]{3}$/.test(clean)) return '#' + clean.slice(1).split('').map(c => c + c).join('');
+    return '';
+}
 
 const text = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 const finite = value => typeof value === 'number' && Number.isFinite(value);
@@ -29,6 +55,8 @@ function normalizeSchema(raw) {
         if (entry.type === 'heading') { if (label) fields.push({ type: 'heading', label }); continue; }
         if (typeof entry.id !== 'string' || !ID_PATTERN.test(entry.id) || seen.has(entry.id) || !label) continue;
         const field = { id: entry.id, type: entry.type, label, description: text(entry.description, LIMITS.description) };
+        // "keepOnReset": true keeps the value when every setting is reset (for what the user picked, like a file).
+        if (entry.keepOnReset === true) field.keepOnReset = true;
         if (entry.type === 'toggle') {
             field.default = entry.default === true;
         } else if (entry.type === 'select') {
@@ -46,6 +74,12 @@ function normalizeSchema(raw) {
             field.step = finite(entry.step) && entry.step > 0 ? entry.step : 1;
             field.slider = entry.slider === true;
             field.default = coerceValue({ type: 'number', min: field.min, max: field.max, step: field.step, default: field.min }, entry.default);
+        } else if (entry.type === 'image') {
+            field.media = entry.media === 'any' ? 'any' : 'image';
+            field.default = imageValue(entry.default);
+        } else if (entry.type === 'color') {
+            field.default = colorValue(entry.default);
+            if (typeof entry.beside === 'string' && ID_PATTERN.test(entry.beside)) field.beside = entry.beside;
         } else {
             field.maxLength = finite(entry.maxLength) ? Math.max(1, Math.min(LIMITS.text, Math.floor(entry.maxLength))) : 200;
             field.default = text(typeof entry.default === 'string' ? entry.default : '', field.maxLength);
@@ -72,6 +106,10 @@ function coerceValue(field, value) {
         }
         case 'text':
             return typeof value === 'string' ? value.slice(0, field.maxLength) : field.default;
+        case 'image':
+            return typeof value === 'string' ? imageValue(value) : field.default;
+        case 'color':
+            return typeof value === 'string' ? colorValue(value) : field.default;
         default:
             return undefined;
     }
@@ -161,7 +199,8 @@ function createPluginSettingsStore({ fs, path, getDirectory, setTimer = setTimeo
     }
     function reset(folder, id) {
         const entry = entryFor(folder);
-        const ids = id === undefined ? entry.schema.filter(field => field.type !== 'heading').map(field => field.id) : [id];
+        // Resetting everything leaves options marked keepOnReset alone; naming one resets it whatever it is.
+        const ids = id === undefined ? entry.schema.filter(field => field.type !== 'heading' && !field.keepOnReset).map(field => field.id) : [id];
         for (const key of ids) {
             if (!fieldOf(entry, key) || !Object.prototype.hasOwnProperty.call(entry.values, key)) continue;
             delete entry.values[key];
@@ -210,7 +249,8 @@ function createPluginSettingsStore({ fs, path, getDirectory, setTimer = setTimeo
 }
 
 // Draws the controls for one plugin into a container. Every change is saved straight away.
-function renderPluginSettingsForm(doc, container, store, folder) {
+// options.pickImage() opens a file picker and resolves to a path, or null when cancelled.
+function renderPluginSettingsForm(doc, container, store, folder, options = {}) {
     const make = (tag, props = {}, children = []) => {
         const node = doc.createElement(tag);
         for (const [key, value] of Object.entries(props)) {
@@ -223,9 +263,33 @@ function renderPluginSettingsForm(doc, container, store, folder) {
         return node;
     };
     const controls = new Map();
+    const rowsById = new Map();
     const values = store.getAll(folder);
+    // The color wheel: a round swatch (a rainbow wheel while no color is chosen) and a button to go back to none.
+    const colorPicker = field => {
+        const input = make('input', { type: 'color', id: `pluginSetting-${field.id}`, title: `${field.label}: choose a color`, 'aria-label': field.label });
+        const reset = make('button', { type: 'button', class: 'plugin-setting-color-reset', title: `${field.label}: none`, 'aria-label': `${field.label}: none`, text: '×' });
+        const box = make('span', { class: 'plugin-setting-color' }, [input, reset]);
+        const show = value => { input.value = value || '#ffffff'; box.classList.toggle('unset', !value); reset.hidden = !value; };
+        show(values[field.id]);
+        let timer = null;
+        input.addEventListener('input', () => { clearTimeout(timer); box.classList.remove('unset'); reset.hidden = false; timer = setTimeout(() => store.set(folder, field.id, input.value), 120); });
+        input.addEventListener('change', () => { clearTimeout(timer); store.set(folder, field.id, input.value); });
+        reset.addEventListener('click', event => { event.preventDefault(); clearTimeout(timer); store.set(folder, field.id, ''); show(''); });
+        input.addEventListener('click', event => event.stopPropagation());
+        input.sailShow = show;
+        return { input, box };
+    };
     const rows = store.schema(folder).map(field => {
         if (field.type === 'heading') return make('h4', { class: 'plugin-setting-heading', text: field.label });
+        if (field.type === 'color') {
+            const { input, box } = colorPicker(field);
+            controls.set(field.id, input);
+            const host = field.beside && rowsById.get(field.beside);
+            if (host) { host.append(box); return null; }
+            const hint = field.description ? make('small', { class: 'plugin-setting-hint', text: field.description }) : null;
+            return make('div', { class: 'plugin-setting' }, [make('label', { class: 'plugin-setting-label', for: input.id, text: field.label }), hint, box]);
+        }
         const hint = field.description ? make('small', { class: 'plugin-setting-hint', text: field.description }) : null;
         const id = `pluginSetting-${field.id}`;
         let input;
@@ -247,6 +311,19 @@ function renderPluginSettingsForm(doc, container, store, folder) {
             input.addEventListener('input', () => { readout.textContent = input.value; });
             input.addEventListener('change', () => { store.set(folder, field.id, Number(input.value)); input.value = store.get(folder, field.id); readout.textContent = input.value; });
             row = make('div', { class: 'plugin-setting' }, [make('label', { class: 'plugin-setting-label', for: id, text: field.label }), hint, make('div', { class: 'plugin-setting-number' }, [input, field.slider ? readout : null])]);
+        } else if (field.type === 'image') {
+            input = make('input', { type: 'text', id, maxlength: LIMITS.image, spellcheck: 'false', placeholder: field.media === 'any' ? 'Choose a picture or video, or paste a file path or https link' : 'Choose a picture, or paste a file path or https link' });
+            input.value = values[field.id];
+            const commit = value => { store.set(folder, field.id, value); input.value = store.get(folder, field.id); };
+            input.addEventListener('change', () => commit(input.value));
+            const browse = make('button', { type: 'button', class: 'outline', text: 'Browse…' });
+            browse.disabled = typeof options.pickImage !== 'function';
+            browse.addEventListener('click', async () => {
+                try { const picked = await options.pickImage(field); if (picked) commit(picked); } catch (error) { console.error('[Plugin settings] picker failed', error); }
+            });
+            const clear = make('button', { type: 'button', class: 'outline', text: 'Clear' });
+            clear.addEventListener('click', () => commit(''));
+            row = make('div', { class: 'plugin-setting' }, [make('label', { class: 'plugin-setting-label', for: id, text: field.label }), hint, make('div', { class: 'plugin-setting-image' }, [input, browse, clear])]);
         } else {
             input = make('input', { type: 'text', id, maxlength: field.maxLength, spellcheck: 'false' });
             input.value = values[field.id];
@@ -254,18 +331,21 @@ function renderPluginSettingsForm(doc, container, store, folder) {
             row = make('div', { class: 'plugin-setting' }, [make('label', { class: 'plugin-setting-label', for: id, text: field.label }), hint, input]);
         }
         controls.set(field.id, input);
+        rowsById.set(field.id, row);
         return row;
-    });
+    }).filter(Boolean);
     container.replaceChildren(...rows);
     // Keep the controls in step when the plugin (or a reset) changes a value.
     const stop = store.observe(folder, (id, value) => {
         const input = controls.get(id);
         if (!input || doc.activeElement === input) return;
-        if (input.type === 'checkbox') input.checked = value === true; else input.value = value;
+        if (input.type === 'checkbox') input.checked = value === true;
+        else if (typeof input.sailShow === 'function') input.sailShow(value);
+        else input.value = value;
         const readout = input.parentElement && input.parentElement.querySelector('.plugin-setting-readout');
         if (readout) readout.textContent = String(value);
     });
     return { destroy: stop };
 }
 
-module.exports = { normalizeSchema, coerceValue, fileNameFor, createPluginSettingsStore, renderPluginSettingsForm, LIMITS };
+module.exports = { normalizeSchema, coerceValue, imageValue, colorValue, fileNameFor, createPluginSettingsStore, renderPluginSettingsForm, LIMITS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS };

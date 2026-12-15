@@ -68,6 +68,13 @@ a.outline:hover { color: #fff; background: rgba(255, 255, 255, .06); }
 #gpPlayBtn:hover { background: linear-gradient(90deg, #5fd844 0%, #22c35c 100%) !important; }
 #gpPlayBtn:active { background: linear-gradient(90deg, #3fae28 0%, #139b43 100%) !important; }
 #gpStopBtn { height: 46px; border-radius: 2px !important; }
+/* Sail's stats strip (6.1+): Steam's square, dark boxes. */
+.gp-stats { border-radius: 2px !important; gap: 1px; background: rgba(255, 255, 255, .06) !important; border: 1px solid rgba(255, 255, 255, .06) !important; }
+.gp-stat { background: #1f242c !important; }
+.gp-stat-label { color: #8f98a0; opacity: 1; letter-spacing: .05em; }
+.gp-stat-value { color: #dcdedf; font-weight: 500; }
+.gp-stat-bar, .gp-stat-bar > span { border-radius: 0 !important; }
+.gp-stat-bar > span { background: #1a9fff !important; }
 .gp-expandable-header { color: #66c0f4; font-size: 13px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
 
 /* Properties window and profile page details. */

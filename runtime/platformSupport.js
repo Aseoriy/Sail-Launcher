@@ -1,6 +1,7 @@
 'use strict';
 
 const { LOCAL_DIALOG_CHANNELS } = require('./localDesktop');
+const { IMAGE_LINK_CHANNEL } = require('./imageLinks');
 
 const NATIVE_SCRIPT_UNAVAILABLE_REASON = 'Native script launchers are unavailable until the installed supervisor supports script-relative execution. Choose a native ELF executable if the game provides one. Existing local setup has not been changed.';
 
@@ -108,10 +109,12 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
         'compatibility-dismiss-setup', 'proton-launch-log', 'proton-installation-status', 'proton-prerequisites',
         'proton-run-installer', 'proton-installation-cancel', 'proton-check-online-prerequisites',
         'proton-install-online-prerequisites', 'proton-cancel-online-prerequisites', 'proton-first-launch-plan', 'proton-first-launch-begin',
-        'game-exe-icon']);
-    const downloadHandles = new Set(['download-game', 'cancel-download', 'pick-download-folder', 'linux-download-import', 'linux-download-list', 'linux-download-adopt', 'linux-download-status', 'linux-download-configure', 'linux-download-open', 'linux-download-resume', 'linux-download-discard', 'get-download-quarantine-summary', 'clear-download-quarantine', 'open-download-quarantine', 'pause-download', 'open-folder-capability', 'uninstall-downloaded-game', 'debrid-validate']);
+        'game-exe-icon', 'game-install-size']);
+    const downloadHandles = new Set(['download-game', 'download-queue-load', 'download-queue-save', 'cancel-download', 'pick-download-folder', 'linux-download-import', 'linux-download-list', 'linux-download-adopt', 'linux-download-status', 'linux-download-configure', 'linux-download-open', 'linux-download-resume', 'linux-download-discard', 'get-download-quarantine-summary', 'clear-download-quarantine', 'open-download-quarantine', 'pause-download', 'open-folder-capability', 'uninstall-downloaded-game', 'debrid-validate',
+        // Download settings: the built-in browser's ad blocking and the resolver/browser cache work on Linux too.
+        'set-adblock', 'get-download-cache-size', 'clear-cache']);
     // Debrid services (TorBox, Real-Debrid...) belong to downloads; their settings arrive as events.
-    const downloadEvents = new Set(['set-debrid-config', 'set-debrid-cache-enabled']);
+    const downloadEvents = new Set(['set-debrid-config', 'set-debrid-cache-enabled', 'set-download-speed-limit', 'set-pixeldrain-proxies', 'set-downloads-held']);
     const discordHandles = new Set(['set-rpc-setting', 'update-rpc']);
     const achievementHandles = new Set(['achievements-import-steam', 'achievements-import-steam-schema', 'achievements-pick-source', 'achievements-read-artwork',
         'achievements-refresh-local', 'achievements-remove-source', 'achievements-review-source', 'achievements-set-library', 'achievements-set-preferences']);
@@ -120,8 +123,11 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
     const accountHandles = new Set(['account-alert-admin-state', 'account-change-password', 'account-delete-remote-profile', 'account-list-remote',
         'account-password-verification', 'account-publish-alert', 'account-publish-update-directive', 'account-list-update-directives',
         'account-set-update-directive-active','account-reset-password', 'account-sign-in', 'account-sign-out', 'account-sign-up',
+        'account-request-verification', 'account-change-username', 'account-sign-out-everywhere', 'account-delete', 'account-export-data',
+        'account-devices-list', 'account-device-rename', 'account-device-forget', 'account-dismiss-signed-out-notice',
         'account-upload-avatar', 'account-upsert-remote', 'account-cloud-delete-file', 'account-cloud-disconnect', 'account-cloud-download-file',
         'account-cloud-link-start', 'account-cloud-list-files', 'account-cloud-list-versions', 'account-cloud-storage-status', 'account-cloud-upload-file',
+        'account-cloud-sync-bases', 'account-cloud-adopt-sync-base',
         'profiles-clear-avatar', 'profiles-set-avatar', 'profiles-clear-protected-settings', 'profiles-export-control-plane', 'profiles-merge-control-plane',
         'profiles-export-local-backup-file', 'profiles-import-local-backup-file', 'profiles-export-portable-file', 'profiles-import-portable-file',
         'profiles-create-portable-download-transfer', 'profiles-create-portable-upload-transfer', 'profiles-import-portable-transfer']);
@@ -156,7 +162,9 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
         || (support.features.autostart.available && autostartHandles.has(channel))
         || (support.features.selfUpdate.available && updateHandles.has(channel))
         || (support.features.localDialogs.available && dialogHandles.has(channel))
-        || (support.features.externalLinks.available && channel === 'open-url');
+        || (support.features.externalLinks.available && channel === 'open-url')
+        // A cover or folder icon from a link goes with picking one from a file.
+        || (support.features.localDialogs.available && channel === IMAGE_LINK_CHANNEL);
     const reason = channel => nativeHandles.has(channel) ? support.features.nativeGames.reason :
         accountHandles.has(channel) ? support.features.accounts.reason :
         discordHandles.has(channel) ? support.features.discord.reason :
@@ -171,7 +179,7 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
         protocolHandles.has(channel) ? support.features.desktopIntegration.reason :
         autostartHandles.has(channel) ? support.features.autostart.reason :
         updateHandles.has(channel) ? support.features.selfUpdate.reason :
-        dialogHandles.has(channel) ? support.features.localDialogs.reason :
+        dialogHandles.has(channel) || channel === IMAGE_LINK_CHANNEL ? support.features.localDialogs.reason :
         channel === 'open-url' ? support.features.externalLinks.reason :
         /steam|import/.test(channel) ? support.features.steamProton.reason : '';
     return {

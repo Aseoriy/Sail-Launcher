@@ -167,15 +167,35 @@ class LinuxDownloads {
             item => item.details?.kind === 'game-install' && item.details.rootPath === record.folder));
         const metadata = await this.metadata(record.gameName, record.sourceId).catch(() => null);
         this.sameScope(record); this.validateFolder(record); this.authorize(event);
-        const result = existing ? { gameId: existing.id } : store.registerDownloadedGameProposal({ gameName: record.gameName, folderPath: record.folder,
-            sourceId: record.sourceId, steamAppId: metadata?.steamAppId });
+        // The same game may already be in the library without an install on this PC (synced from
+        // another PC); attach the download to it rather than adding a second copy.
+        const sameGame = existing ? null : store.uninstalledGameNamed(record.gameName);
+        const result = existing ? { gameId: existing.id }
+            : sameGame ? store.attachDownloadedFolder(sameGame, record.folder)
+            : store.registerDownloadedGameProposal({ gameName: record.gameName, folderPath: record.folder, sourceId: record.sourceId, steamAppId: metadata?.steamAppId });
         record.scope = this.scope(result.gameId); record.phase = 'installation-required'; this.write(record);
         const configured = await this.configure(event, { gameId: String(result.gameId) });
         return { ...configured, state: store.getState(), snapshot: store.loadActiveSnapshot() };
     }
     // Removes an unfinished (failed, interrupted or stopped) download and the files Sail kept for it.
-    async discard(event, { id }) {
+    // A finished download that never made it into the library (shown as "Files saved") can be
+    // removed too: from the list only, or with its game folder when deleteFiles is true.
+    async discard(event, { id, deleteFiles = true }) {
         this.initialize(); const record = this.records.get(id);
+        if (record && record.published === true && !this.operations.has(id) && !this.reviews.has(id)) {
+            const games = new Set(this.getStore().loadActiveSnapshot().myGames.map(game => String(game.id)));
+            if (record.scope.gameId !== 'launcher-device' && games.has(record.scope.gameId)) throw Error('This game is in your library. Uninstall it from the game page instead.');
+            this.authorize(event);
+            const active = this.scope();
+            if (record.scope.profileId !== active.profileId || record.scope.libraryId !== active.libraryId) throw Error('Remove this download from the library it was saved in.');
+            if (deleteFiles === true && fs.existsSync(record.folder)) {
+                this.validateFolder(record);
+                if (typeof this.removeDirectory !== 'function') throw Error('Removing downloads is unavailable.');
+                await this.removeDirectory(record.folder);
+            }
+            this.forget(id);
+            return true;
+        }
         if (!record || this.operations.has(id) || record.published === true || !['failed', 'canceled', 'interrupted', 'paused'].includes(record.phase)) throw Error('Only unfinished downloads can be removed.');
         if (record.phase === 'paused' && this.registry.get(id)) throw Error('Cancel this paused download in the Downloads list instead.');
         this.authorize(event); this.sameScope(record);
@@ -279,7 +299,9 @@ class LinuxDownloads {
         const formatBytes = bytes => bytes >= 1024 ** 3 ? (bytes / 1024 ** 3).toFixed(2) + ' GB' : bytes >= 1024 ** 2 ? (bytes / 1024 ** 2).toFixed(1) + ' MB' : bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KB' : Math.round(bytes) + ' B';
         const progress = data => send('download-progress', { id: options.id, ...data,
             ...(data.percent !== undefined ? { percent: Math.floor(data.percent) } : {}),
-            ...Object.fromEntries(['downloaded', 'total', 'speed'].filter(key => data[key] !== undefined).map(key => [key, formatBytes(data[key])])) });
+            ...Object.fromEntries(['downloaded', 'total', 'speed'].filter(key => data[key] !== undefined).map(key => [key, formatBytes(data[key])])),
+            // Exact counts for the whole-job progress (the labels above are rounded).
+            ...Object.fromEntries(['downloaded', 'total', 'speed'].filter(key => Number.isFinite(data[key])).map(key => [key + 'Bytes', data[key]])) });
         // After a restart the paused job is re-registered around its own unchanged staging folder.
         if (previous && !this.registry.get(options.id)) this.registry.restore(options.id, { gameName: options.gameName, installDir: options.installDir, defaultRoot: this.defaultRoot,
             directory: previous.folder, matchesIdentity: folder => { this.validateFolder(previous); return folder === previous.folder; } });

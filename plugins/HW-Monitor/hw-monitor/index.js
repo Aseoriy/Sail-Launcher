@@ -16,7 +16,6 @@ module.exports = function(SailAPI) {
                 gap: 6px;
                 padding: 4px 10px;
                 background: rgba(0, 0, 0, 0.35);
-                backdrop-filter: blur(10px);
                 border: 1px solid var(--border-color, rgba(255,255,255,0.08));
                 border-radius: 8px;
                 font-size: 10px;
@@ -86,20 +85,42 @@ module.exports = function(SailAPI) {
     }
 
     // AMD and some Intel GPUs report load through sysfs on Linux when nvidia-smi is not available.
+    // The file that worked is remembered, so the folder isn't listed again every few seconds.
+    let sysfsGpuFile = null;
     function sysfsGpuLoad() {
+        if (sysfsGpuFile) {
+            try {
+                const value = Number.parseFloat(fs.readFileSync(sysfsGpuFile, 'utf8'));
+                if (Number.isFinite(value)) return value;
+            } catch (_) { /* The card went away; look again below. */ }
+            sysfsGpuFile = null;
+        }
         try {
             for (const card of fs.readdirSync('/sys/class/drm')) {
                 if (!/^card\d+$/.test(card)) continue;
-                const value = Number.parseFloat(fs.readFileSync(`/sys/class/drm/${card}/device/gpu_busy_percent`, 'utf8'));
-                if (Number.isFinite(value)) return value;
+                const file = `/sys/class/drm/${card}/device/gpu_busy_percent`;
+                let value = NaN;
+                try { value = Number.parseFloat(fs.readFileSync(file, 'utf8')); } catch (_) { continue; }
+                if (Number.isFinite(value)) { sysfsGpuFile = file; return value; }
             }
         } catch (_) { /* No readable GPU load. */ }
         return -1;
     }
 
     let gpuQueryInFlight = false;
+    // Without an NVIDIA driver there is no nvidia-smi; stop starting it every few seconds once that is clear.
+    let nvidiaSmiMissing = false;
+    function showGpu(gpuEl, gpu) {
+        if (Number.isFinite(gpu) && gpu >= 0) {
+            gpuEl.textContent = Math.round(gpu) + '%';
+            colorize(gpuEl, gpu);
+        } else {
+            gpuEl.textContent = 'N/A';
+        }
+    }
     function updateGpu(gpuEl) {
         if (!gpuEl || gpuQueryInFlight) return;
+        if (nvidiaSmiMissing) { showGpu(gpuEl, process.platform === 'linux' ? sysfsGpuLoad() : -1); return; }
         gpuQueryInFlight = true;
         execFile(process.platform === 'win32' ? 'nvidia-smi.exe' : 'nvidia-smi', ['--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'], {
             timeout: 2000,
@@ -107,15 +128,11 @@ module.exports = function(SailAPI) {
             maxBuffer: 64 * 1024
         }, (error, stdout) => {
             gpuQueryInFlight = false;
+            if (error && error.code === 'ENOENT') nvidiaSmiMissing = true;
             if (!gpuEl.isConnected) return;
             let gpu = error ? -1 : Number.parseFloat(String(stdout).trim());
             if (!(gpu >= 0) && process.platform === 'linux') gpu = sysfsGpuLoad();
-            if (Number.isFinite(gpu) && gpu >= 0) {
-                gpuEl.textContent = Math.round(gpu) + '%';
-                colorize(gpuEl, gpu);
-            } else {
-                gpuEl.textContent = 'N/A';
-            }
+            showGpu(gpuEl, gpu);
         });
     }
 
@@ -135,7 +152,15 @@ module.exports = function(SailAPI) {
     }
 
     update();
-    setInterval(update, 5000);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) update(); });
+    const timer = setInterval(update, 5000);
+    const onVisible = () => { if (!document.hidden) update(); };
+    document.addEventListener('visibilitychange', onVisible);
     console.log('[Plugin] Hardware Monitor loaded');
+    return {
+        dispose() {
+            clearInterval(timer);
+            document.removeEventListener('visibilitychange', onVisible);
+            widget.remove();
+        }
+    };
 };

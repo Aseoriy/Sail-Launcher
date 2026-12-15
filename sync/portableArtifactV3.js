@@ -182,40 +182,49 @@ function decodeInput(input) {
     return input;
 }
 
+// Paths are only built when something fails, so a large library is walked without making a string per value.
+function preflightPath(entry) {
+    const parts = [];
+    for (let current = entry; current.parent; current = current.parent) {
+        parts.push(typeof current.key === 'number' ? `[${current.key}]` : `.${current.key}`);
+    }
+    return `$${parts.reverse().join('')}`;
+}
+
 function preflight(value, { allowUndefined = false } = {}) {
-    const stack = [{ value, path: '$', depth: 0 }];
+    const stack = [{ value, parent: null, key: null, depth: 0 }];
     const seen = new Set();
     let nodes = 0;
     while (stack.length) {
         const current = stack.pop();
         nodes += 1;
-        if (nodes > LIMITS.nodes) fail(current.path, 'Portable artifact contains too many values', 'SAIL_PORTABLE_TOO_COMPLEX');
-        if (current.depth > LIMITS.depth) fail(current.path, `Portable artifact exceeds depth ${LIMITS.depth}`, 'SAIL_PORTABLE_TOO_DEEP');
+        if (nodes > LIMITS.nodes) fail(preflightPath(current), 'Portable artifact contains too many values', 'SAIL_PORTABLE_TOO_COMPLEX');
+        if (current.depth > LIMITS.depth) fail(preflightPath(current), `Portable artifact exceeds depth ${LIMITS.depth}`, 'SAIL_PORTABLE_TOO_DEEP');
         const item = current.value;
         if (item === undefined && allowUndefined) continue;
         if (item === null || typeof item === 'boolean') continue;
         if (typeof item === 'number') {
-            if (!Number.isFinite(item)) fail(current.path, 'Portable numbers must be finite');
+            if (!Number.isFinite(item)) fail(preflightPath(current), 'Portable numbers must be finite');
             continue;
         }
         if (typeof item === 'string') {
-            if (hasControlCharacters(item)) fail(current.path, 'Portable strings cannot contain control characters');
+            if (hasControlCharacters(item)) fail(preflightPath(current), 'Portable strings cannot contain control characters');
             continue;
         }
-        if (typeof item !== 'object') fail(current.path, 'Portable values must be JSON data');
-        if (seen.has(item)) fail(current.path, 'Portable artifacts cannot contain cycles');
+        if (typeof item !== 'object') fail(preflightPath(current), 'Portable values must be JSON data');
+        if (seen.has(item)) fail(preflightPath(current), 'Portable artifacts cannot contain cycles');
         seen.add(item);
         if (Array.isArray(item)) {
             for (let index = item.length - 1; index >= 0; index--) {
-                stack.push({ value: item[index], path: `${current.path}[${index}]`, depth: current.depth + 1 });
+                stack.push({ value: item[index], parent: current, key: index, depth: current.depth + 1 });
             }
             continue;
         }
-        if (!isPlainObject(item)) fail(current.path, 'Portable objects must use the ordinary JSON object prototype', 'SAIL_PORTABLE_PROTOTYPE_REJECTED');
+        if (!isPlainObject(item)) fail(preflightPath(current), 'Portable objects must use the ordinary JSON object prototype', 'SAIL_PORTABLE_PROTOTYPE_REJECTED');
         for (const key of Object.keys(item)) {
-            if (PROTOTYPE_KEYS.has(key.toLowerCase())) fail(`${current.path}.${key}`, 'Prototype-bearing keys are forbidden', 'SAIL_PORTABLE_PROTOTYPE_REJECTED');
-            if (hasControlCharacters(key)) fail(`${current.path}.${key}`, 'Portable property names cannot contain control characters');
-            stack.push({ value: item[key], path: `${current.path}.${key}`, depth: current.depth + 1 });
+            if (PROTOTYPE_KEYS.has(key.toLowerCase())) fail(`${preflightPath(current)}.${key}`, 'Prototype-bearing keys are forbidden', 'SAIL_PORTABLE_PROTOTYPE_REJECTED');
+            if (hasControlCharacters(key)) fail(`${preflightPath(current)}.${key}`, 'Portable property names cannot contain control characters');
+            stack.push({ value: item[key], parent: current, key, depth: current.depth + 1 });
         }
     }
     let bytes;
@@ -296,9 +305,21 @@ function optional(output, key, value) {
     if (value !== undefined && value !== null && value !== '') output[key] = value;
 }
 
+// A library with achievements checks the same few thousand icon addresses on every save; remember the ones that passed.
+const approvedArtworkCache = new Map();
+
 function approvedArtworkUrl(value, path, { nullable = true } = {}) {
     if (nullable && (value === null || value === undefined || value === '')) return null;
     const text = stringValue(value, path, { min: 1, max: 2048 });
+    const known = approvedArtworkCache.get(text);
+    if (known !== undefined) return known;
+    const approved = checkArtworkUrl(text, path);
+    if (approvedArtworkCache.size >= 20000) approvedArtworkCache.clear();
+    approvedArtworkCache.set(text, approved);
+    return approved;
+}
+
+function checkArtworkUrl(text, path) {
     let parsed;
     try { parsed = new URL(text); }
     catch (_) { fail(path, 'Artwork URL is malformed'); }

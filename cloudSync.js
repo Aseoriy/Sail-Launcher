@@ -869,14 +869,28 @@ const dropbox = {
 };
 
 // 4. MEDIAFIRE (Experimental HTTP session client)
+// Credentials and session tokens go in a POST body, never in the URL, so they can't end up in
+// proxy, server or crash logs that record request lines.
+function mediaFirePost(endpoint, fields) {
+    const body = new URLSearchParams({ ...fields, response_format: 'json' }).toString();
+    return request(`https://www.mediafire.com/api/1.4/${endpoint}`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Content-Length': Buffer.byteLength(body)
+        }
+    }, body);
+}
+
 const mediaFire = {
     async connect(email, password, appId, apiKey) {
         // Build SHA1 signature
         const sigString = email + password + appId + apiKey;
         const signature = crypto.createHash('sha1').update(sigString).digest('hex');
-        
-        const url = `https://www.mediafire.com/api/1.4/user/get_session_token.php?email=${encodeURIComponent(email)}&password=${encodeURIComponent(password)}&application_id=${appId}&signature=${signature}&response_format=json`;
-        const res = await request(url);
+
+        const res = await mediaFirePost('user/get_session_token.php', {
+            email: String(email), password: String(password), application_id: String(appId), signature
+        });
         
         if (res.body.response && res.body.response.session_token) {
             const tokens = {
@@ -919,8 +933,7 @@ const mediaFire = {
         const safeName = gameName.replace(/[<>:"/\\|?*]+/g, '');
         
         // List files in root directory
-        const url = `https://www.mediafire.com/api/1.4/folder/get_content.php?session_token=${tokens.session_token}&content_type=files&response_format=json`;
-        const res = await request(url);
+        const res = await mediaFirePost('folder/get_content.php', { session_token: tokens.session_token, content_type: 'files' });
         if (!res.body.response || !res.body.response.folder_content || !res.body.response.folder_content.files) {
             return [];
         }
@@ -943,8 +956,7 @@ const mediaFire = {
         if (!tokens || !tokens.session_token) throw new Error('Mediafire account not connected');
         
         // Get Direct Link
-        const linkUrl = `https://www.mediafire.com/api/1.4/file/get_links.php?session_token=${tokens.session_token}&quick_key=${quickKey}&response_format=json`;
-        const linkRes = await request(linkUrl);
+        const linkRes = await mediaFirePost('file/get_links.php', { session_token: tokens.session_token, quick_key: String(quickKey) });
         if (!linkRes.body.response || !linkRes.body.response.links || !linkRes.body.response.links[0]) {
             throw new Error('Could not get download link from Mediafire');
         }

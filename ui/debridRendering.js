@@ -36,10 +36,37 @@ function renderDebridServices(document, wrap, services, stateValue, callbacks = 
     const statuses = state.status && typeof state.status === 'object' ? state.status : {};
     const onValidate = typeof callbacks.onValidate === 'function' ? callbacks.onValidate : () => {};
     const onClear = typeof callbacks.onClear === 'function' ? callbacks.onClear : () => {};
+    const onSelect = typeof callbacks.onSelect === 'function' ? callbacks.onSelect : () => {};
     wrap.replaceChildren();
-    for (const service of Array.isArray(services) ? services.slice(0, 16) : []) {
+    const valid = (Array.isArray(services) ? services.slice(0, 16) : [])
+        .filter(service => /^[a-z][a-z0-9-]{0,63}$/.test(displayText(service && service.id, 64)));
+    if (!valid.length) return;
+    // One service at a time: a picker with each service's state, then that service's card.
+    const connected = id => !!keys[id] && statuses[id] && statuses[id].ok === true;
+    const wanted = displayText(callbacks.selectedId, 64);
+    const selected = valid.find(service => service.id === wanted)
+        || valid.find(service => service.id === state.active && connected(service.id))
+        || valid.find(service => connected(service.id))
+        || valid.find(service => keys[service.id])
+        || valid[0];
+    const picker = document.createElement('select');
+    picker.className = 'debrid-picker';
+    picker.setAttribute('aria-label', 'Debrid service');
+    picker.style.cssText = 'width:100%;padding:9px 10px;background:var(--bg-color);border:1px solid var(--border-color);color:var(--text-color);border-radius:8px;font-size:13px;';
+    for (const service of valid) {
+        const id = displayText(service.id, 64);
+        const option = document.createElement('option');
+        option.value = id;
+        const note = connected(id) ? (state.active === id ? ' · connected, in use' : ' · connected')
+            : keys[id] ? ' · key not working' : '';
+        option.textContent = displayText(service.name, 80) + note;
+        option.selected = service === selected;
+        picker.appendChild(option);
+    }
+    picker.addEventListener('change', () => onSelect(picker.value));
+    wrap.appendChild(picker);
+    for (const service of [selected]) {
         const id = displayText(service && service.id, 64);
-        if (!/^[a-z][a-z0-9-]{0,63}$/.test(id)) continue;
         const row = document.createElement('div');
         row.style.cssText = 'border:1px solid var(--border-color);border-radius:10px;padding:10px 12px;background:var(--bg-color);';
         const isActive = state.active === id && !!keys[id] && statuses[id] && statuses[id].ok === true;

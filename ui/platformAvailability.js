@@ -64,17 +64,21 @@ function installPlatformAvailability(document, ipc) {
         // Controls stay disabled only while the feature behind them is unavailable.
         const groups = [
             ['#autoStartToggle', features.autostart],
-            ['#steamApiKeyInput, #steamIdInput, #discordTokenInput', features.accounts],
+            ['#steamApiKeyInput, #steamIdInput', features.accounts],
             ['[id^="custom-google-"], [id^="custom-onedrive-"], [id^="custom-dropbox-"]', features.cloudSync],
             ['#browseExeBtn', features.nativeGames],
             ['#browseSaveBtn, #browseDriveBtn', features.saveDiscovery],
-            ['#browseEmulatorBtn, #browseRomBtn', features.emulation]
+            ['#browseEmulatorBtn, #browseRomBtn', features.emulation],
+            ['#maintenanceEnabledToggle', features.maintenance]
         ];
         for (const [selector, feature] of groups) {
             if (feature && feature.available) continue;
             document.querySelectorAll(selector).forEach(element => {
                 element.disabled = true;
                 element.title = (feature && feature.reason) || 'Unavailable on this platform.';
+                // Switches hide their checkbox, so the row shows the reason and looks unavailable.
+                const row = element.closest && element.closest('.acct-toggle-row');
+                if (row) { row.title = element.title; row.classList.add('is-unavailable'); row.setAttribute('aria-disabled', 'true'); }
             });
         }
         document.addEventListener('click', event => {

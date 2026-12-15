@@ -123,6 +123,8 @@ function safeDownloadErrorMessage(download) {
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, 220);
+    // Sail's own space check says how much is needed and free; keep that (it has no paths or links).
+    if (/^Not enough disk space .* needs [\d.]+ [KMG]B and the drive has [\d.]+ [KMG]B free\./.test(sanitized)) return sanitized.split('. Free up')[0] + '.';
     if (/not enough disk|disk space/i.test(raw)) return 'There is not enough disk space to finish this download.';
     if (/404|file no longer exists|no longer has this file/i.test(raw)) return 'The file is no longer available on that host.';
     if (/captcha|verification|cloudflare|browser/i.test(raw)) return 'This host needs a browser step before the download can continue.';

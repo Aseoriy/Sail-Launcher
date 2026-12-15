@@ -58,7 +58,7 @@ body.sl-layout .sl-top-nav .sidebar-page-link {
 }
 body.sl-layout .sl-top-nav .sidebar-page-link .sidebar-page-icon, body.sl-layout .sl-top-nav .sidebar-page-link .sidebar-page-meta { display: none; }
 body.sl-layout .sl-top-nav .sidebar-page-link:hover { color: var(--sl-text-strong) !important; background: rgba(255, 255, 255, .05) !important; }
-body.sl-layout .sl-top-nav .sidebar-page-link.active-tab { color: var(--sl-accent) !important; border-bottom-color: var(--sl-accent) !important; background: transparent !important; }
+body.sl-layout .sl-top-nav .sidebar-page-link.active-tab { color: var(--sl-accent) !important; border-bottom-color: transparent !important; background: rgba(255, 255, 255, .06) !important; font-weight: 700 !important; }
 body.sl-layout .sl-top-nav .sl-tab-off, body.sl-layout .sl-top-nav .sl-tab-hidden { display: none !important; }
 /* A layout's names for the pages, drawn from the label's data attribute, so Sail's own labels are never changed. */
 body.sl-layout .sl-top-nav .sidebar-page-label[data-sl-name] { font-size: 0; }
@@ -156,13 +156,19 @@ body.sl-layout.sl-portrait #gameGrid:not(.list-view) .game-card:hover .card-text
 .sl-shelf { margin: 0 0 18px; }
 .sl-shelf-title, .sl-all-title { margin: 0 0 10px; font-size: 13px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--sl-text-bright); }
 /* One row only: extra rows collapse to nothing, so a card is never cut in half. */
-.sl-shelf-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); grid-template-rows: auto; grid-auto-rows: 0; gap: 14px; overflow: hidden; }
+/* Only one row of cards shows, so the row clips; the padding (cancelled by the negative margin) leaves room for the hover
+   scale and the focus ring, which used to be cut off at the outer cards and over the next heading. */
+.sl-shelf-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); grid-template-rows: auto; grid-auto-rows: 0; gap: 14px; overflow: hidden; padding: 6px; margin: -6px; }
 .sl-shelf-card { appearance: none; display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 0; background: transparent !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; transform: none !important; color: var(--sl-text) !important; font: inherit; text-align: left; text-transform: none; letter-spacing: 0; cursor: pointer; }
 .sl-shelf-when { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--sl-muted); }
 .sl-shelf-art { position: relative; display: block; aspect-ratio: 460 / 215; overflow: hidden; background: var(--sl-art); border: 1px solid var(--sl-line); border-radius: 2px; transition: transform .18s ease, box-shadow .18s ease; }
 .sl-shelf-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .sl-shelf-letter { display: grid; place-items: center; height: 100%; font-size: 40px; font-weight: 700; color: var(--sl-menu-bg); }
 .sl-shelf-card:hover .sl-shelf-art, .sl-shelf-card:focus-visible .sl-shelf-art { transform: scale(1.025); box-shadow: 0 8px 24px rgba(0, 0, 0, .55); }
+/* The keyboard ring goes round the picture, not the whole card with its label and title. */
+.sl-shelf-card:focus, .sl-row:focus, .sl-group:focus { outline: none; }
+.sl-shelf-card:focus-visible .sl-shelf-art { outline: 2px solid var(--sl-accent); outline-offset: 2px; }
+.sl-row:focus-visible, .sl-group:focus-visible { outline: 2px solid var(--sl-accent); outline-offset: -2px; }
 .sl-shelf-card b { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ---- Game page block: a hero image with the title over it, and stats next to Play ---- */
@@ -181,6 +187,9 @@ body.sl-layout.sl-hero #gpStatusText { font-size: 12px; color: var(--sl-muted); 
 .sl-stats[hidden] { display: none; }
 .sl-stat small { display: block; font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--sl-muted); margin-bottom: 2px; }
 .sl-stat b { font-size: 14px; font-weight: 500; color: var(--sl-text); }
+/* Sail 6.1+ has its own stats strip under the action bar (play time, last played, achievements, cloud saves, size),
+   so the layout's copy beside Play would show the same numbers twice. Older Sail has no strip and keeps these. */
+body.sl-layout:has(#gamePageView .gp-stats .gp-stat) .sl-stats { display: none !important; }
 
 /* ---- Bottom bar block ---- */
 body.sl-layout .sl-bottom { display: flex; align-items: center; flex: none; height: 32px; padding: 0 10px; background: var(--sl-top); border-top: 1px solid rgba(0, 0, 0, .55); font-size: 12.5px; }
@@ -195,8 +204,8 @@ body.sl-layout.sl-props-on #gameSettingsModal .modal-content {
     background: var(--sl-bg) !important; border: 1px solid rgba(0, 0, 0, .6) !important; border-radius: 2px !important; box-shadow: 0 24px 70px rgba(0, 0, 0, .75) !important; color: var(--sl-text);
 }
 body.sl-layout.sl-props-on #gameSettingsModal .modal-content > h2 { display: none; }
-body.sl-layout.sl-props-on #gameSettingsModal .close-x { position: absolute; top: 8px; right: 10px; z-index: 5; width: 30px; height: 30px; padding: 0; background: transparent !important; border: 0 !important; box-shadow: none !important; color: var(--sl-muted) !important; font-size: 16px; }
-body.sl-layout.sl-props-on #gameSettingsModal .close-x:hover { color: var(--sl-text-strong) !important; background: rgba(255, 255, 255, .08) !important; }
+body.sl-layout.sl-props-on #gameSettingsModal .close-x { position: absolute; top: 8px; right: 10px; margin: 0 !important; transform: none !important; z-index: 5; width: 30px; height: 30px; padding: 0; background: transparent !important; border: 0 !important; box-shadow: none !important; color: var(--sl-muted) !important; font-size: 16px; }
+body.sl-layout.sl-props-on #gameSettingsModal .close-x:hover { color: var(--sl-text-strong) !important; background: rgba(255, 255, 255, .08) !important; transform: none !important; }
 .sl-props { display: grid; grid-template-columns: 240px minmax(0, 1fr); height: 100%; }
 .sl-props-nav { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; background: var(--sl-surface-strong); border-right: 1px solid rgba(0, 0, 0, .5); padding: 0 0 12px; }
 .sl-props-game { display: flex; align-items: center; gap: 10px; padding: 16px 14px 14px; margin-bottom: 6px; border-bottom: 1px solid var(--sl-line); }
@@ -296,3 +305,10 @@ body.sl-layout .app-container { position: relative; }
     .sl-pf-actions { flex-direction: row; margin-left: 0; }
     .sl-pf-bar { grid-template-columns: 120px minmax(0, 1fr) 84px; }
 }
+
+/* Sail's right-click menu, in the layout's menu colours. */
+body.sl-layout .sail-context-menu { padding: 4px 0; min-width: 220px; background: var(--sl-menu-bg); border: 1px solid var(--sl-menu-border); border-radius: 2px; box-shadow: 0 10px 30px rgba(0, 0, 0, .6); font-family: var(--sl-font); }
+body.sl-layout #sailContextMenu .sail-context-item { padding: 7px 16px !important; border-radius: 0 !important; color: var(--sl-text-bright) !important; font-size: 13px; }
+body.sl-layout #sailContextMenu .sail-context-item:hover:not(:disabled), body.sl-layout #sailContextMenu .sail-context-item:focus-visible { background: var(--sl-menu-hover) !important; color: var(--sl-text-strong) !important; }
+body.sl-layout #sailContextMenu .sail-context-item.is-danger { color: #ff7b7b !important; }
+body.sl-layout .sail-context-divider { margin: 4px 0; background: var(--sl-menu-line); }

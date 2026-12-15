@@ -91,6 +91,16 @@ export function hubUpload(input = {}) {
   };
 }
 
+// The device that made an upload, as the launcher reports it. Optional: older launchers send none, and a
+// bad value is dropped rather than failing the upload.
+export function deviceStamp(input) {
+  if (!input || typeof input !== 'object') return null;
+  const key = String(input.key || '');
+  if (!/^[a-f0-9]{32}$/.test(key)) return null;
+  const name = String(input.name || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 64);
+  return { device_key: key, device_name: name || 'Sail device' };
+}
+
 export class HttpError extends Error {
   constructor(status, message, code = null) {
     super(message);

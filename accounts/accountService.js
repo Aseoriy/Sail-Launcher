@@ -4,6 +4,7 @@ const path = require('path');
 const { createClient } = require('@supabase/supabase-js');
 const WebSocket = require('ws');
 const { SailCloudClient, sha256 } = require('./sailCloud');
+const { DeviceIdentity } = require('./deviceIdentity');
 const { parseVersionTargets } = require('../ui/launcherLogic');
 const {
     PORTABLE_SCHEMA,
@@ -40,6 +41,16 @@ function cloudUuid(kind, value, scope = '') {
 async function clockSafeAuthFetch(input, init) {
     const response = await fetch(input, init);
     const url = typeof input === 'string' ? input : String(input && input.url || input || '');
+    // Remember why the server refused to renew the sign-in, so a sign-out that follows can say why.
+    if (!response.ok && response.status >= 400 && response.status < 500 && /\/auth\/v1\/token\?(.*&)?grant_type=refresh_token/.test(url)) {
+        let code = '';
+        try {
+            const body = await response.clone().json();
+            code = String(body && (body.error_code || body.code || body.error) || '');
+        } catch (_) { /* The status alone is enough. */ }
+        clockSafeAuthFetch.onRefreshRejected(code || `http_${response.status}`);
+        return response;
+    }
     if (!response.ok || !/\/auth\/v1\/(token|verify)(\?|$)/.test(url)) return response;
     let body;
     try {
@@ -62,6 +73,28 @@ async function clockSafeAuthFetch(input, init) {
     });
 }
 clockSafeAuthFetch.onSkew = () => {};
+clockSafeAuthFetch.onRefreshRejected = () => {};
+
+// Shown after the server ends this PC's sign-in without the user signing out here.
+const SIGNED_OUT_MESSAGES = Object.freeze({
+    elsewhere: 'You were signed out of your Sail account on this PC because the sign-in was ended somewhere else: "Sign out everywhere" was used on another PC, or you signed out on the Sail Hub website. Sign in again to keep syncing.',
+    account: 'You were signed out of your Sail account on this PC because the account was deleted or blocked.',
+    expired: 'You were signed out of your Sail account on this PC because the sign-in expired and could not be renewed. Sign in again to keep syncing.',
+    unknown: 'You were signed out of your Sail account on this PC by Sail Cloud. Sign in again to keep syncing.'
+});
+
+function signedOutReason(code) {
+    const value = String(code || '');
+    if (value === 'refresh_token_not_found' || value === 'session_not_found') return 'elsewhere';
+    if (value === 'user_not_found' || value === 'user_banned') return 'account';
+    if (value === 'refresh_token_already_used' || value === 'session_expired') return 'expired';
+    return 'unknown';
+}
+
+function signedOutNoticeFor(code, at = new Date()) {
+    const reason = signedOutReason(code);
+    return { reason, code: String(code || '').slice(0, 60), at: new Date(at).toISOString(), message: SIGNED_OUT_MESSAGES[reason] };
+}
 
 function emptyRemoteIdentityAliases() {
     return {
@@ -102,6 +135,45 @@ function rowsByColumns(rows) {
         groups.get(key).push(row);
     }
     return [...groups.values()];
+}
+
+// Profiles, libraries and presets are written by id, but a name may be used once per owner (per
+// account for profiles, per profile for the other two). A row is written with this PC's name only
+// when this PC's copy is newer than the cloud's; otherwise the cloud's name stays (another PC renamed
+// it since). Rows that take each other's names (a swap) first get a temporary name. A name held by a
+// row this PC doesn't write keeps the cloud's name, so one clash never stops the whole sync.
+// rows: { id, name, updated_at?, ... }; remote: { id, name, updated_at }; ownerOf(row) -> owner key.
+function planIdentityWrites(rows, remote, ownerOf) {
+    const remoteById = new Map((remote || []).map(row => [String(row.id).toLowerCase(), row]));
+    const planned = rows.map(row => {
+        const current = remoteById.get(String(row.id).toLowerCase());
+        if (!current || current.name === row.name) return row;
+        const cloudTime = Date.parse(current.updated_at || '') || 0;
+        const localTime = Date.parse(row.updated_at || '') || 0;
+        if (localTime > cloudTime) return row;
+        return { ...row, name: current.name, ...(current.updated_at ? { updated_at: current.updated_at } : {}) };
+    });
+    const writing = new Set(planned.map(row => String(row.id).toLowerCase()));
+    const holder = new Map();
+    for (const row of remote || []) holder.set(`${ownerOf(row)}\u0000${row.name}`, String(row.id).toLowerCase());
+    const staged = [];
+    const final = planned.map(row => {
+        const id = String(row.id).toLowerCase();
+        const current = remoteById.get(id);
+        if (current && current.name === row.name) return row;
+        const heldBy = holder.get(`${ownerOf(row)}\u0000${row.name}`);
+        if (!heldBy || heldBy === id) return row;
+        const other = planned.find(item => String(item.id).toLowerCase() === heldBy);
+        if (writing.has(heldBy) && other && other.name !== row.name) {
+            if (!staged.some(item => String(item.id).toLowerCase() === heldBy)) {
+                staged.push({ ...other, name: `${String(other.name).slice(0, 60)} ~${heldBy.slice(0, 8)}` });
+            }
+            return row;
+        }
+        // A new row was already matched to the cloud row of the same name by reconcilePortableIdentities.
+        return current ? { ...row, name: current.name } : row;
+    });
+    return { staged, rows: final };
 }
 
 function identityTimestamp(row) {
@@ -396,6 +468,13 @@ class SafeStorageAdapter {
     }
 }
 
+// PostgREST's answer when a table isn't there yet (a server without the 6.1.0 migration).
+function isMissingRelation(error) {
+    const code = String(error && error.code || '');
+    const message = String(error && error.message || '');
+    return code === '42P01' || code === 'PGRST205' || /does not exist|could not find the table/i.test(message);
+}
+
 class AccountService {
     constructor({ app, safeStorage }) {
         this.storage = new SafeStorageAdapter(
@@ -421,11 +500,26 @@ class AccountService {
         this.passwordChallenge = null;
         // A short local record of sign-in events (names only, never tokens) so an unexpected sign-out can be traced.
         this.diagnosticsPath = path.join(app.getPath('userData'), 'auth-diagnostics.log');
-        this.client.auth.onAuthStateChange(event => this.recordAuth(`auth event: ${event}`));
-        clockSafeAuthFetch.onSkew = seconds => this.recordAuth(`device clock differs from the auth server by ${seconds}s`);
-        this.sailCloud = new SailCloudClient({
-            getAccessToken: () => this.accessToken()
+        this.signedOutNoticePath = path.join(app.getPath('userData'), 'sail_signed_out_notice.json');
+        this.signedOutNotice = this.readSignedOutNotice();
+        this.signOutRequested = false;
+        this.lastRefreshRejection = null;
+        this.client.auth.onAuthStateChange(event => {
+            this.recordAuth(`auth event: ${event}`);
+            if (event === 'SIGNED_OUT') this.noteSignedOut();
+            else if (event === 'SIGNED_IN') this.dismissSignedOutNotice();
         });
+        clockSafeAuthFetch.onSkew = seconds => this.recordAuth(`device clock differs from the auth server by ${seconds}s`);
+        clockSafeAuthFetch.onRefreshRejected = code => {
+            this.lastRefreshRejection = { code, at: Date.now() };
+            this.recordAuth(`sign-in renewal refused: ${code}`);
+        };
+        this.device = new DeviceIdentity({ directory: app.getPath('userData'), appVersion: typeof app.getVersion === 'function' ? app.getVersion() : '' });
+        this.sailCloud = new SailCloudClient({
+            getAccessToken: () => this.accessToken(),
+            getDevice: () => this.device.describe()
+        });
+        this.deviceTouchedFor = null;
         this.remoteControlPlaneInFlight = new Map();
         this.artifactBytesCache = new Map();
         this.remoteIdentityAliases = emptyRemoteIdentityAliases();
@@ -441,10 +535,43 @@ class AccountService {
     }
 
     resetCloudRequestState() {
+        this.deviceTouchedFor = null;
         this.remoteControlPlaneInFlight = new Map();
         this.artifactBytesCache = new Map();
         this.remoteIdentityAliases = emptyRemoteIdentityAliases();
         this.remoteIdentityInFlight = new Map();
+    }
+
+    readSignedOutNotice() {
+        try {
+            const notice = JSON.parse(fs.readFileSync(this.signedOutNoticePath, 'utf8'));
+            if (!notice || !SIGNED_OUT_MESSAGES[notice.reason] || !Date.parse(notice.at)) return null;
+            return { reason: notice.reason, code: String(notice.code || '').slice(0, 60), at: notice.at, message: SIGNED_OUT_MESSAGES[notice.reason] };
+        } catch (_) { return null; }
+    }
+
+    // A sign-out this PC didn't ask for (Sign Out, Sign out everywhere and Delete account set
+    // signOutRequested first). The reason comes from the refused renewal just before it.
+    noteSignedOut() {
+        if (this.signOutRequested) {
+            this.signOutRequested = false;
+            return;
+        }
+        const rejection = this.lastRefreshRejection && Date.now() - this.lastRefreshRejection.at < 60000
+            ? this.lastRefreshRejection.code
+            : '';
+        this.signedOutNotice = signedOutNoticeFor(rejection);
+        this.lastRefreshRejection = null;
+        this.recordAuth(`signed out without a sign-out on this PC (${this.signedOutNotice.reason}${rejection ? `: ${rejection}` : ''})`);
+        try { fs.writeFileSync(this.signedOutNoticePath, JSON.stringify(this.signedOutNotice)); } catch (_) { /* Best effort. */ }
+        this.resetCloudRequestState();
+        try { if (typeof this.onSignedOutNotice === 'function') this.onSignedOutNotice(this.signedOutNotice); } catch (_) { /* Best effort. */ }
+    }
+
+    dismissSignedOutNotice() {
+        this.signedOutNotice = null;
+        try { fs.removeSync(this.signedOutNoticePath); } catch (_) { /* Best effort. */ }
+        return { dismissed: true };
     }
 
     async accessToken() {
@@ -487,13 +614,18 @@ class AccountService {
         const session = await this.session();
         if (!session || !session.user) {
             this.recordAuth(`state: signed out (secure storage available: ${this.storage ? this.storage.isEncryptionAvailable() : 'n/a'})`);
-            return { signedIn: false, user: null, profile: null };
+            return { signedIn: false, user: null, profile: null, signedOutNotice: this.signedOutNotice || null };
         }
         const { data: profile } = await this.client
             .from('profiles')
             .select('id,username,avatar_url,created_at')
             .eq('id', session.user.id)
             .maybeSingle();
+        // The first time this run sees the account signed in, it lists this PC on the account (in the
+        // background; the devices list is optional and never holds up sign-in).
+        if (this.deviceTouchedFor !== session.user.id && !this.deviceTouchInFlight) {
+            this.deviceTouchInFlight = this.touchDevice({ userId: session.user.id }).finally(() => { this.deviceTouchInFlight = null; });
+        }
         return {
             signedIn: true,
             user: { id: session.user.id, email: session.user.email || '' },
@@ -581,13 +713,28 @@ class AccountService {
         return { success: true, message: 'An 8-digit verification code was sent to your account email.' };
     }
 
+    // Sensitive account changes (username, deletion) need the same emailed 8-digit code as a password change.
+    async requestAccountVerification() {
+        const result = await this.requestPasswordChangeVerification();
+        return { ...result, message: 'An 8-digit verification code was sent to your account email.' };
+    }
+
     async changePassword(password, nonce) {
         const nextPassword = String(password || '');
-        const verificationCode = String(nonce || '').trim();
         if (nextPassword.length < 8) throw new Error('The new password must be at least 8 characters.');
+        await this.consumeVerificationCode(nonce);
+        const { error } = await this.client.auth.updateUser({ password: nextPassword });
+        if (error) throw error;
+        return { success: true };
+    }
+
+    // Checks the emailed code once. Afterwards the session counts as freshly verified, which the
+    // account edge functions require.
+    async consumeVerificationCode(nonce) {
+        const verificationCode = String(nonce || '').trim();
         if (!/^\d{8}$/.test(verificationCode)) throw new Error('Enter all 8 digits from the code in your email.');
         const challenge = this.passwordChallenge;
-        if (!challenge) throw new Error('Email a verification code before changing your password.');
+        if (!challenge) throw new Error('Email a verification code first, then enter it here.');
         if (Date.now() - challenge.requestedAt > 10 * 60 * 1000) {
             this.passwordChallenge = null;
             throw new Error('That verification code expired. Email a new code and try again.');
@@ -609,17 +756,158 @@ class AccountService {
             throw new Error('The verification code did not match this Sail account.');
         }
 
-        // Consume the challenge before the update so a successful OTP cannot be replayed.
+        // Consume the challenge before the change so a successful OTP cannot be replayed.
         this.passwordChallenge = null;
-        const { error } = await this.client.auth.updateUser({ password: nextPassword });
+        return verified.user;
+    }
+
+    async invokeAccountFunction(name, body, fallback) {
+        let result;
+        try { result = await this.client.functions.invoke(name, { body }); }
+        catch (error) { throw new Error(await functionErrorMessage(error, fallback)); }
+        if (result.error) throw new Error(await functionErrorMessage(result.error, fallback));
+        return result.data || {};
+    }
+
+    async changeUsername(username, nonce) {
+        const clean = String(username || '').trim();
+        if (!/^[A-Za-z0-9_.-]{3,32}$/.test(clean)) {
+            throw new Error('Username must be 3-32 characters using letters, numbers, dots, dashes, or underscores.');
+        }
+        const account = await this.state();
+        if (!account.signedIn) throw new Error('Sign in before changing your username.');
+        await this.consumeVerificationCode(nonce);
+        await this.invokeAccountFunction('account-update-username', { username: clean }, 'Unable to change the username right now.');
+        return this.state();
+    }
+
+    // The PCs signed in to this account, newest first, with this one marked. `available: false` means the
+    // server doesn't have the devices list yet (6.1.0 migration not applied), so the UI can say so.
+    async listDevices() {
+        const account = await this.state();
+        if (!account.signedIn) throw new Error('Sign in to see your devices.');
+        const self = this.device.describe();
+        await this.touchDevice({ force: true, userId: account.user.id });
+        const { data, error } = await this.client.from('sail_devices')
+            .select('device_key,name,platform,app_version,created_at,last_seen_at')
+            .order('last_seen_at', { ascending: false });
+        if (error) {
+            if (isMissingRelation(error)) return { available: false, current: self, devices: [] };
+            throw error;
+        }
+        return {
+            available: true,
+            current: self,
+            devices: (data || []).map(row => ({ ...row, current: row.device_key === self.key }))
+        };
+    }
+
+    // Tells the server this PC is signed in (name, platform, Sail version). Once per account per run
+    // unless forced; never fails the caller.
+    async touchDevice({ force = false, userId = null } = {}) {
+        try {
+            if (!userId) {
+                const account = await this.state();
+                if (!account.signedIn || !account.user) return false;
+                userId = account.user.id;
+            }
+            if (!force && this.deviceTouchedFor === userId) return true;
+            const self = this.device.describe();
+            const { error } = await this.client.rpc('sail_touch_device', {
+                p_device_key: self.key, p_name: self.name, p_platform: self.platform, p_app_version: self.appVersion
+            });
+            if (error) return false;
+            this.deviceTouchedFor = userId;
+            return true;
+        } catch (_) { return false; }
+    }
+
+    async renameDevice(name) {
+        const described = this.device.rename(name);
+        const account = await this.state();
+        if (account.signedIn) await this.touchDevice({ force: true, userId: account.user.id });
+        return described;
+    }
+
+    // Removes a PC from the list. It doesn't sign that PC out (Sign out everywhere does); if it is still
+    // signed in it shows up again the next time it starts.
+    async forgetDevice(deviceKey) {
+        const key = String(deviceKey || '');
+        if (!/^[a-f0-9]{32}$/.test(key)) throw new Error('That device was not found.');
+        if (key === this.device.describe().key) throw new Error('This PC can\'t be removed while you are signed in on it. Sign out instead.');
+        const account = await this.state();
+        if (!account.signedIn) throw new Error('Sign in to manage your devices.');
+        const { error } = await this.client.from('sail_devices').delete().eq('device_key', key);
         if (error) throw error;
-        return { success: true };
+        return this.listDevices();
+    }
+
+    // Revokes every session of this account (all PCs and the website), then this one.
+    async signOutEverywhere() {
+        const account = await this.state();
+        if (!account.signedIn) return { signedIn: false, user: null, profile: null };
+        this.recordAuth('sign out everywhere requested by the launcher');
+        const { error } = await this.requestedSignOut('global');
+        if (error) throw error;
+        this.passwordChallenge = null;
+        this.resetCloudRequestState();
+        return { signedIn: false, user: null, profile: null };
+    }
+
+    // Deletes the account and its Sail Cloud data on the server. Local libraries on this PC stay.
+    async deleteAccount(nonce, confirmation) {
+        if (String(confirmation || '') !== 'DELETE') throw new Error('Type DELETE to confirm account deletion.');
+        const account = await this.state();
+        if (!account.signedIn) throw new Error('Sign in before deleting your account.');
+        await this.consumeVerificationCode(nonce);
+        await this.invokeAccountFunction('account-delete', { confirm: 'DELETE' }, 'Unable to delete the account right now.');
+        this.recordAuth('account deleted from the launcher');
+        try { await this.requestedSignOut('local'); } catch (_) {}
+        this.resetCloudRequestState();
+        return { signedIn: false, user: null, profile: null, deleted: true };
+    }
+
+    // Everything Sail Cloud keeps for this account, newest version of each item, written into
+    // `directory` (account.json plus one file per cloud item).
+    async exportAccountData(directory) {
+        const account = await this.state();
+        if (!account.signedIn) throw new Error('Sign in before exporting your account data.');
+        const files = await this.listCloudFiles();
+        const written = [];
+        const safe = value => String(value || '').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 120) || 'item';
+        for (const file of files) {
+            const { metadata, bytes } = await this.sailCloud.downloadArtifact(file.id);
+            const type = String(metadata && metadata.content_type || '');
+            const extension = /zip/.test(type) ? '.zip' : /json/.test(type) ? '.json' : '.bin';
+            const relative = path.join('sail-cloud', safe(file.artifact_type), `${safe(file.logical_key)}-v${file.revision}${extension}`);
+            fs.mkdirSync(path.join(directory, path.dirname(relative)), { recursive: true });
+            fs.writeFileSync(path.join(directory, relative), Buffer.from(bytes));
+            written.push({ ...file, file: relative.split(path.sep).join('/') });
+        }
+        fs.writeFileSync(path.join(directory, 'account.json'), JSON.stringify({
+            exportedAt: new Date().toISOString(),
+            account: { id: account.user.id, email: account.user.email, username: account.profile && account.profile.username || '',
+                createdAt: account.profile && account.profile.created_at || null, avatarUrl: account.profile && account.profile.avatar_url || null },
+            sailCloud: written
+        }, null, 2) + '\n');
+        return { files: written.length };
+    }
+
+    // auth-js announces SIGNED_OUT before signOut() returns, so the flag covers exactly this call.
+    async requestedSignOut(scope) {
+        this.signOutRequested = true;
+        this.dismissSignedOutNotice();
+        try {
+            return await this.client.auth.signOut({ scope });
+        } finally {
+            this.signOutRequested = false;
+        }
     }
 
     async signOut() {
         this.recordAuth('sign out requested by the launcher');
         this.passwordChallenge = null;
-        await this.client.auth.signOut({ scope: 'local' });
+        await this.requestedSignOut('local');
         this.resetCloudRequestState();
         return { signedIn: false, user: null, profile: null };
     }
@@ -975,9 +1263,9 @@ class AccountService {
 
     async writeControlPlaneIdentities(account, artifact) {
         const [profilesResult, librariesResult, presetsResult] = await Promise.all([
-            this.client.from('launcher_profiles').select('id,name'),
-            this.client.from('launcher_libraries').select('id,profile_id,name'),
-            this.client.from('launcher_presets').select('id,profile_id,name')
+            this.client.from('launcher_profiles').select('id,name,updated_at'),
+            this.client.from('launcher_libraries').select('id,profile_id,name,updated_at'),
+            this.client.from('launcher_presets').select('id,profile_id,name,updated_at')
         ]);
         for (const result of [profilesResult, librariesResult, presetsResult]) {
             if (result.error) throw result.error;
@@ -1014,17 +1302,19 @@ class AccountService {
             ...(row.createdAt ? { created_at: row.createdAt } : {}),
             ...(row.updatedAt ? { updated_at: row.updatedAt } : {})
         }));
-        for (const rows of rowsByColumns(profiles)) {
-            const { error } = await this.client.from('launcher_profiles').upsert(rows, { onConflict: 'id' });
-            if (error) throw error;
-        }
-        for (const rows of rowsByColumns(libraries)) {
-            const { error } = await this.client.from('launcher_libraries').upsert(rows, { onConflict: 'id' });
-            if (error) throw error;
-        }
-        for (const rows of rowsByColumns(presets)) {
-            const { error } = await this.client.from('launcher_presets').upsert(rows, { onConflict: 'id' });
-            if (error) throw error;
+        const byProfile = row => String(row.profile_id || '').toLowerCase();
+        const writes = [
+            ['launcher_profiles', planIdentityWrites(profiles, profilesResult.data, () => '')],
+            ['launcher_libraries', planIdentityWrites(libraries, librariesResult.data, byProfile)],
+            ['launcher_presets', planIdentityWrites(presets, presetsResult.data, byProfile)]
+        ];
+        for (const [table, plan] of writes) {
+            for (const batch of [plan.staged, plan.rows]) {
+                for (const rows of rowsByColumns(batch)) {
+                    const { error } = await this.client.from(table).upsert(rows, { onConflict: 'id' });
+                    if (error) throw error;
+                }
+            }
         }
         this.remoteIdentityAliases = reconciled.aliases;
         return { artifact: remoteArtifact, profiles, libraries, presets };
@@ -1329,6 +1619,9 @@ class AccountService {
 module.exports = {
     AccountService,
     SafeStorageAdapter,
+    planIdentityWrites,
+    signedOutNoticeFor,
+    clockSafeAuthFetch,
     SAIL_SUPABASE_URL,
     SAIL_SUPABASE_PUBLISHABLE_KEY
 };

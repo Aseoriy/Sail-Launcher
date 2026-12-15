@@ -58,9 +58,11 @@ module.exports = function (SailAPI, context) {
 
     function el(tag, props = {}, children = []) {
         const node = document.createElement(tag);
+        // The layout styles its own buttons; this keeps Sail's outline accent style from drawing a ring round them.
+        if (tag === 'button') node.classList.add('sail-own-hover');
         for (const [key, value] of Object.entries(props)) {
             if (value === undefined || value === null || value === false) continue;
-            if (key === 'class') node.className = value;
+            if (key === 'class') node.className = tag === 'button' ? `${value} sail-own-hover` : value;
             else if (key === 'text') node.textContent = value;
             else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
             else node.setAttribute(key, value === true ? '' : String(value));
@@ -80,6 +82,19 @@ module.exports = function (SailAPI, context) {
         return node;
     };
     const frame = fn => { let queued = 0; return () => { if (queued) return; queued = requestAnimationFrame(() => { queued = 0; fn(); }); }; };
+    // Sail 6.0.1 draws its own right-click menu; older versions get the system one. Works from the id, since indexes move.
+    function gameMenu(id, event) {
+        if (typeof SailAPI.showGameMenu === 'function') { SailAPI.showGameMenu(id, event); return; }
+        event.preventDefault();
+        const game = SailAPI.getGame(id);
+        if (game) ipcRenderer.send('show-game-context', game.index);
+    }
+    // Swaps a list's children only when they changed, so the same rows are not taken out and put back on every redraw.
+    function setChildren(parent, nodes) {
+        const current = parent.children;
+        if (current.length === nodes.length && nodes.every((node, index) => current[index] === node)) return;
+        parent.replaceChildren(...nodes);
+    }
 
     // ---- Layout packs ------------------------------------------------------------------------
     // The built-in Steam pack is read through the same checks as an installed one. Its options are this plugin's own
@@ -328,37 +343,75 @@ module.exports = function (SailAPI, context) {
             render();
         });
 
+        const rows = new Map();
+        const heads = new Map();
         function row(game, activeId) {
             const cover = SailAPI.getCover(game.id, 'header');
-            const letter = () => el('span', { class: 'sl-thumb sl-thumb-letter', text: (game.name || '?').trim().charAt(0).toUpperCase() });
-            const thumb = cover ? el('img', { class: 'sl-thumb', src: cover, alt: '', loading: 'lazy' }) : letter();
-            if (cover) thumb.addEventListener('error', () => thumb.replaceWith(letter()), { once: true });
-            const item = el('button', { type: 'button', class: `sl-row${game.id === activeId ? ' is-active' : ''}${game.isRunning ? ' is-running' : ''}`, role: 'listitem', 'data-id': game.id, title: game.name }, [thumb, el('span', { class: 'sl-name', text: game.name }), game.isRunning ? el('span', { class: 'sl-state', text: 'Running' }) : null]);
-            item.addEventListener('click', () => SailAPI.openGame(game.id));
-            item.addEventListener('contextmenu', event => { event.preventDefault(); ipcRenderer.send('show-game-context', game.index); });
+            const firstLetter = (game.name || '?').trim().charAt(0).toUpperCase();
+            const look = cover || `letter:${firstLetter}`;
+            let entry = rows.get(game.id);
+            if (!entry || entry.look !== look) {
+                const letter = () => el('span', { class: 'sl-thumb sl-thumb-letter', text: firstLetter });
+                const thumb = cover ? el('img', { class: 'sl-thumb', src: cover, alt: '', loading: 'lazy', decoding: 'async' }) : letter();
+                if (cover) thumb.addEventListener('error', () => thumb.replaceWith(letter()), { once: true });
+                const name = el('span', { class: 'sl-name' });
+                const item = el('button', { type: 'button', class: 'sl-row', role: 'listitem', 'data-id': game.id }, [thumb, name]);
+                item.addEventListener('click', () => SailAPI.openGame(game.id));
+                item.addEventListener('contextmenu', event => gameMenu(game.id, event));
+                entry = { item, name, state: null, look };
+                rows.set(game.id, entry);
+            }
+            const { item } = entry;
+            if (entry.name.textContent !== game.name) { entry.name.textContent = game.name; item.title = game.name; }
+            item.classList.toggle('is-active', game.id === activeId);
+            item.classList.toggle('is-running', !!game.isRunning);
+            if (game.isRunning && !entry.state) { entry.state = el('span', { class: 'sl-state', text: 'Running' }); item.append(entry.state); }
+            else if (!game.isRunning && entry.state) { entry.state.remove(); entry.state = null; }
+            entry.seen = true;
             return item;
         }
         function group(title, games, activeId) {
             if (!games.length) return [];
             const key = title.toLowerCase();
             const closed = collapsed.has(key);
-            const head = el('button', { type: 'button', class: `sl-group${closed ? ' is-closed' : ''}`, 'aria-expanded': closed ? 'false' : 'true' }, [el('span', { class: 'sl-dash', text: closed ? '+' : '—' }), el('span', { text: title.toUpperCase() }), el('span', { class: 'sl-count', text: `(${games.length})` })]);
-            head.addEventListener('click', () => { if (collapsed.has(key)) collapsed.delete(key); else collapsed.add(key); render(); });
-            return [head, ...(closed ? [] : games.map(game => row(game, activeId)))];
+            let head = heads.get(key);
+            if (!head) {
+                const dash = el('span', { class: 'sl-dash' });
+                const count = el('span', { class: 'sl-count' });
+                const button = el('button', { type: 'button', class: 'sl-group' }, [dash, el('span', { text: title.toUpperCase() }), count]);
+                button.addEventListener('click', () => { if (collapsed.has(key)) collapsed.delete(key); else collapsed.add(key); render(); });
+                head = { button, dash, count };
+                heads.set(key, head);
+            }
+            head.button.classList.toggle('is-closed', closed);
+            head.button.setAttribute('aria-expanded', closed ? 'false' : 'true');
+            head.dash.textContent = closed ? '+' : '—';
+            head.count.textContent = `(${games.length})`;
+            return [head.button, ...(closed ? [] : games.map(game => row(game, activeId)))];
         }
+        let empty = null;
         function render() {
             const query = search.value.trim().toLowerCase();
             const activeId = SailAPI.getActiveGameId();
             const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
             const all = SailAPI.getGames().filter(game => !query || game.name.toLowerCase().includes(query)).sort(byName);
+            for (const entry of rows.values()) entry.seen = false;
             let nodes;
             if (filter.value === 'favorites') nodes = group('Favorites', all.filter(game => game.isFavorite), activeId);
             else if (filter.value === 'recent') nodes = group('Recently played', all.filter(game => game.lastPlayed).sort((a, b) => b.lastPlayed - a.lastPlayed), activeId);
             else if (filter.value === 'never') nodes = group('Never played', all.filter(game => !game.playtime && !game.lastPlayed), activeId);
             else nodes = [...group('Favorites', all.filter(game => game.isFavorite), activeId), ...group('Games', all.filter(game => !game.isFavorite), activeId)];
+            // Games that were removed (or filtered out) let go of their rows.
+            for (const [id, entry] of rows) if (!entry.seen) rows.delete(id);
+            if (!nodes.length) {
+                const text = query ? 'No games match.' : 'Nothing here yet.';
+                if (!empty) empty = el('div', { class: 'sl-empty' });
+                if (empty.textContent !== text) empty.textContent = text;
+                nodes = [empty];
+            }
             const scroll = list.scrollTop;
-            list.replaceChildren(...(nodes.length ? nodes : [el('div', { class: 'sl-empty', text: query ? 'No games match.' : 'Nothing here yet.' })]));
-            list.scrollTop = scroll;
+            setChildren(list, nodes);
+            if (list.scrollTop !== scroll) list.scrollTop = scroll;
             const library = document.getElementById('libraryView');
             home.classList.toggle('is-active', !activeId && !!library && library.getClientRects().length > 0);
             // Follow the grid's own search box when something else clears it.
@@ -600,10 +653,11 @@ module.exports = function (SailAPI, context) {
         document.querySelector('.app-container').after(bar);
         function update() {
             const { active, total } = SailAPI.getDownloadSummary ? SailAPI.getDownloadSummary() : { active: 0, total: 0 };
-            downloadText.textContent = !total ? L.downloads : active ? `${L.downloads} - ${active} of ${total} item${total === 1 ? '' : 's'} active` : `${L.downloads} - ${total} of ${total} item${total === 1 ? '' : 's'} complete`;
+            const text = !total ? L.downloads : active ? `${L.downloads} - ${active} of ${total} item${total === 1 ? '' : 's'} active` : `${L.downloads} - ${total} of ${total} item${total === 1 ? '' : 's'} complete`;
+            if (downloadText.textContent !== text) downloadText.textContent = text;
         }
         update();
-        const timer = setInterval(update, 1500);
+        const timer = setInterval(() => { if (!document.hidden) update(); }, 1500);
         return { update, destroy() { clearInterval(timer); bar.remove(); } };
     }
 
@@ -621,22 +675,34 @@ module.exports = function (SailAPI, context) {
             const days = Math.floor((new Date().setHours(0, 0, 0, 0) - new Date(ms).setHours(0, 0, 0, 0)) / 86400000);
             return days <= 0 ? L.today : days === 1 ? L.yesterday : days < 7 ? L.thisWeek : days < 31 ? L.thisMonth : L.earlier;
         };
+        let shown = '';
+        let cardsById = new Map();
         function update() {
             const games = SailAPI.getGames();
-            title.textContent = L.allGames.replace('{count}', String(games.length));
+            const heading = L.allGames.replace('{count}', String(games.length));
+            if (title.textContent !== heading) title.textContent = heading;
             if (shelfKind !== 'recent') return;
-            const recent = games.filter(game => game.lastPlayed).sort((a, b) => b.lastPlayed - a.lastPlayed).slice(0, 6);
+            const recent = games.filter(game => game.lastPlayed).sort((a, b) => b.lastPlayed - a.lastPlayed).slice(0, 6)
+                .map(game => ({ game, cover: SailAPI.getCover(game.id, 'hero') || SailAPI.getCover(game.id, 'header'), label: when(game.lastPlayed) }));
             shelf.hidden = !recent.length;
-            if (!recent.length) return;
-            const cards = recent.map(game => {
-                const cover = SailAPI.getCover(game.id, 'hero') || SailAPI.getCover(game.id, 'header');
+            const signature = JSON.stringify(recent.map(({ game, cover, label }) => [game.id, game.name, cover, label]));
+            if (!recent.length || signature === shown) return;
+            shown = signature;
+            const next = new Map();
+            const cards = recent.map(({ game, cover, label }) => {
+                const key = `${game.id}\n${game.name}\n${cover}\n${label}`;
+                const kept = cardsById.get(key);
+                if (kept) { next.set(key, kept); return kept; }
                 const letter = () => el('span', { class: 'sl-shelf-letter', text: (game.name || '?').charAt(0).toUpperCase() });
-                const art = cover ? el('img', { src: cover, alt: '', loading: 'lazy' }) : letter();
+                const art = cover ? el('img', { src: cover, alt: '', loading: 'lazy', decoding: 'async' }) : letter();
                 if (cover) art.addEventListener('error', () => art.replaceWith(letter()), { once: true });
-                const card = el('button', { type: 'button', class: 'sl-shelf-card', title: game.name }, [el('small', { class: 'sl-shelf-when', text: when(game.lastPlayed) }), el('span', { class: 'sl-shelf-art' }, [art]), el('b', { text: game.name })]);
+                const card = el('button', { type: 'button', class: 'sl-shelf-card', title: game.name }, [el('small', { class: 'sl-shelf-when', text: label }), el('span', { class: 'sl-shelf-art' }, [art]), el('b', { text: game.name })]);
                 card.addEventListener('click', () => SailAPI.openGame(game.id));
+                card.addEventListener('contextmenu', event => gameMenu(game.id, event));
+                next.set(key, card);
                 return card;
             });
+            cardsById = next;
             shelf.replaceChildren(el('h2', { class: 'sl-shelf-title', text: L.recentGames }), el('div', { class: 'sl-shelf-row' }, cards));
         }
         return { update, destroy() { shelf.remove(); title.remove(); } };
@@ -1056,6 +1122,7 @@ module.exports = function (SailAPI, context) {
     // Steam has no tall art for keeps its wide one, and a cover you picked yourself is never replaced. Puts them back afterwards.
     function coverSwapper() {
         const isSteamArt = url => /^https:\/\/[^/]*steamstatic\.com\//.test(url);
+        const known = new Map();
         function apply() {
             const games = SailAPI.getGames();
             for (const card of document.querySelectorAll('#gameGrid .game-card')) {
@@ -1064,15 +1131,18 @@ module.exports = function (SailAPI, context) {
                 if (!image || !game || image.dataset.slState) continue;
                 const url = isSteamArt(image.getAttribute('src') || '') ? SailAPI.getCover(game.id, 'portrait') : '';
                 if (!url) { image.dataset.slState = 'kept'; continue; }
+                if (known.get(url) === true) { image.dataset.slOriginal = image.getAttribute('src') || ''; image.dataset.slState = 'tall'; image.src = url; continue; }
+                if (known.get(url) === false) { image.dataset.slState = 'wide'; continue; }
                 image.dataset.slState = 'probing';
                 const probe = new Image();
                 probe.onload = () => {
+                    known.set(url, true);
                     if (!image.isConnected || image.dataset.slState !== 'probing') return;
                     image.dataset.slOriginal = image.getAttribute('src') || '';
                     image.dataset.slState = 'tall';
                     image.src = url;
                 };
-                probe.onerror = () => { if (image.dataset.slState === 'probing') image.dataset.slState = 'wide'; };
+                probe.onerror = () => { known.set(url, false); if (image.dataset.slState === 'probing') image.dataset.slState = 'wide'; };
                 probe.src = url;
             }
         }

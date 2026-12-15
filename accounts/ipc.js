@@ -1,6 +1,7 @@
 const { AccountService, SafeStorageAdapter } = require('./accountService');
 const { ProfileStore, extractProtectedLocalSettings } = require('./profileStore');
 const { serializePortableArtifact } = require('../sync/portableArtifactV3');
+const { CloudSyncBaseStore } = require('./cloudSyncBase');
 const crypto = require('crypto');
 const fs = require('fs-extra');
 const path = require('path');
@@ -64,6 +65,9 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
     }
     const accountService = localOnly ? null : new AccountService({ app, safeStorage });
     const profileStore = new ProfileStore(app.getPath('userData'), { assertMutationAllowed: assertProfileMutationAllowed });
+    // The Sail Cloud revision each game save/config was last synced to on this PC (device-local).
+    const cloudSyncBases = localOnly ? null : new CloudSyncBaseStore({ filePath: path.join(app.getPath('userData'), 'cloud-save-sync.json') });
+    const syncTracked = artifactType => artifactType === 'game-save' || artifactType === 'game-config';
     const pendingExecutionSelections = new Map();
     const executionSelectionTtlMs = 30 * 60 * 1000;
     const maxPendingExecutionSelections = 32;
@@ -218,6 +222,8 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         }
         const current = await loadProtectedSettings();
         const next = { ...current, ...extracted };
+        // Every library save passes through here; only encrypt and write again when a protected value changed.
+        if (protectedSettingsCache === current && JSON.stringify(next) === JSON.stringify(current)) return next;
         if (!protectedSettingsStorage.isEncryptionAvailable()) {
             pendingProtectedSettings = { ...pendingProtectedSettings, ...extracted };
             protectedSettingsCache = null;
@@ -324,6 +330,47 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         payload && payload.password,
         payload && payload.nonce
     )));
+    ipcMain.handle('account-request-verification', guarded('account-request-verification', () => accountService.requestAccountVerification()));
+    ipcMain.handle('account-change-username', guarded('account-change-username', (_event, payload) => {
+        const input = exactPayload(payload, ['username', 'nonce'], 'Username change');
+        return accountService.changeUsername(input.username, input.nonce);
+    }));
+    ipcMain.handle('account-sign-out-everywhere', guarded('account-sign-out-everywhere', async () => {
+        const result = await accountService.signOutEverywhere();
+        notifySessionChanged();
+        return result;
+    }));
+    ipcMain.handle('account-delete', guarded('account-delete', async (_event, payload) => {
+        const input = exactPayload(payload, ['nonce', 'confirmation'], 'Account deletion');
+        const result = await accountService.deleteAccount(input.nonce, input.confirmation);
+        notifySessionChanged();
+        return result;
+    }));
+    // The user picks a folder; main writes everything Sail Cloud keeps for the account into a new
+    // subfolder, plus this PC's launcher profile as a portable file.
+    ipcMain.handle('account-export-data', guarded('account-export-data', async () => {
+        const picked = await dialog.showOpenDialog({ title: 'Choose where to save your Sail account data', properties: ['openDirectory', 'createDirectory'] });
+        if (picked.canceled || !picked.filePaths || !picked.filePaths[0]) return { canceled: true };
+        const stamp = new Date().toISOString().slice(0, 10);
+        let directory = path.join(picked.filePaths[0], `Sail account data ${stamp}`);
+        for (let n = 2; fs.existsSync(directory); n++) directory = path.join(picked.filePaths[0], `Sail account data ${stamp} (${n})`);
+        fs.mkdirSync(directory, { recursive: true });
+        const result = await accountService.exportAccountData(directory);
+        try {
+            fs.writeFileSync(path.join(directory, 'launcher-profile.sail.json'), `${serializePortableArtifact(profileStore.exportActivePortable())}\n`, 'utf8');
+        } catch (error) { console.warn('Launcher profile export skipped:', messageOf(error)); }
+        return { canceled: false, directory, files: result.files };
+    }));
+    ipcMain.handle('account-devices-list', guarded('account-devices-list', () => accountService.listDevices()));
+    ipcMain.handle('account-device-rename', guarded('account-device-rename', (_event, payload) => {
+        const input = exactPayload(payload, ['name'], 'Device rename');
+        return accountService.renameDevice(input.name);
+    }));
+    ipcMain.handle('account-device-forget', guarded('account-device-forget', (_event, payload) => {
+        const input = exactPayload(payload, ['deviceKey'], 'Device removal');
+        return accountService.forgetDevice(input.deviceKey);
+    }));
+    ipcMain.handle('account-dismiss-signed-out-notice', guarded('account-dismiss-signed-out-notice', () => accountService.dismissSignedOutNotice()));
     ipcMain.handle('account-sign-out', guarded('account-sign-out', async () => {
         const result = await accountService.signOut();
         notifySessionChanged();
@@ -381,20 +428,41 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
             gameId: input.gameId,
             operation: 'transfer-read'
         });
+        const { activeProfileId, activeLibraryId } = profileStore.getState();
+        const tracked = syncTracked(artifactType) && !!cloudSyncBases;
+        const base = tracked ? cloudSyncBases.get(activeProfileId, activeLibraryId, logicalKey) : null;
+        // Without an explicit revision (the user chose "upload this PC's save"), Sail Cloud must still
+        // be at the revision this PC last synced. A PC that never synced this save uploads as before.
+        const expectedRemoteRevision = input.expectedRemoteRevision !== undefined
+            ? input.expectedRemoteRevision
+            : base ? base.revision : undefined;
+        if (expectedRemoteRevision !== undefined && (!Number.isSafeInteger(expectedRemoteRevision) || expectedRemoteRevision < 0)) {
+            throw new Error('The expected cloud revision is invalid.');
+        }
         try {
-            return await accountService.uploadCloudFile({
-                profileId: profileStore.getState().activeProfileId,
-                libraryId: profileStore.getState().activeLibraryId,
+            const uploaded = await accountService.uploadCloudFile({
+                profileId: activeProfileId,
+                libraryId: activeLibraryId,
                 gameId: gameId === 'launcher-portable' ? null : gameId,
                 configEntryId: configEntryId || null,
                 artifactType,
                 logicalKey,
-                expectedRevision: input.expectedRemoteRevision,
+                expectedRevision: expectedRemoteRevision,
                 maxVersions: input.maxVersions,
                 contentType: input.contentType,
                 filePath: resolved.details.targetPath,
                 controlPlane: profileStore.exportControlPlane()
             });
+            const revision = Number(uploaded && uploaded.revision);
+            if (tracked && Number.isSafeInteger(revision) && revision > 0) cloudSyncBases.set(activeProfileId, activeLibraryId, logicalKey, revision, 'upload');
+            return uploaded;
+        } catch (error) {
+            if (tracked && error && error.code === 'REVISION_CONFLICT') {
+                throw Object.assign(new Error('This save changed in Sail Cloud on another device since this PC last synced it.'), {
+                    code: 'CLOUD_SAVE_CONFLICT'
+                });
+            }
+            throw error;
         } finally {
             try { fs.unlinkSync(resolved.details.targetPath); } catch (_) {}
         }
@@ -438,7 +506,40 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         const transfer = scope.gameId === 'launcher-portable'
             ? profileStore.createLauncherTransferCapability(resolved.details.targetPath, 'transfer-read')
             : profileStore.createTransferCapability(scope.gameId, resolved.details.targetPath, 'transfer-read');
+        if (syncTracked(scope.artifactType) && cloudSyncBases) {
+            const { activeProfileId, activeLibraryId } = profileStore.getState();
+            let revision = Number(result && result.revision);
+            if (input.revision !== undefined) {
+                try {
+                    const versions = await accountService.listCloudVersions({ profileId: activeProfileId, libraryId: activeLibraryId,
+                        gameId: scope.gameId, logicalKey: scope.logicalKey, expectedArtifactType: scope.artifactType });
+                    for (const version of Array.isArray(versions) ? versions : []) revision = Math.max(revision || 0, Number(version.revision) || 0);
+                } catch (_) {}
+            }
+            if (Number.isSafeInteger(revision) && revision > 0) cloudSyncBases.set(activeProfileId, activeLibraryId, scope.logicalKey, revision, 'download', { allowOlder: true });
+        }
         return { result, transfer };
+    }));
+    // What this PC last synced, per logical key, for the active profile and library (sync badges and
+    // the before-launch check).
+    ipcMain.handle('account-cloud-sync-bases', guarded('account-cloud-sync-bases', () => {
+        if (!cloudSyncBases) return {};
+        const { activeProfileId, activeLibraryId } = profileStore.getState();
+        return cloudSyncBases.forLibrary(activeProfileId, activeLibraryId);
+    }));
+    // A PC from before 6.1.0 has no base yet. When the before-launch check finds this PC's save
+    // already current with Sail Cloud, it adopts the newest cloud revision once (main looks it up).
+    ipcMain.handle('account-cloud-adopt-sync-base', guarded('account-cloud-adopt-sync-base', async (_event, payload) => {
+        const input = exactPayload(payload, ['gameId', 'logicalKey'], 'Sail Cloud sync state');
+        const scope = validateCloudScope(input.gameId, input.logicalKey);
+        if (!syncTracked(scope.artifactType) || !cloudSyncBases) return null;
+        const { activeProfileId, activeLibraryId } = profileStore.getState();
+        const existing = cloudSyncBases.get(activeProfileId, activeLibraryId, scope.logicalKey);
+        if (existing) return existing;
+        const versions = await accountService.listCloudVersions({ profileId: activeProfileId, libraryId: activeLibraryId,
+            gameId: scope.gameId, logicalKey: scope.logicalKey, expectedArtifactType: scope.artifactType });
+        const newest = (Array.isArray(versions) ? versions : []).reduce((max, version) => Math.max(max, Number(version.revision) || 0), 0);
+        return newest > 0 ? cloudSyncBases.set(activeProfileId, activeLibraryId, scope.logicalKey, newest, 'adopted') : null;
     }));
     ipcMain.handle('account-cloud-link-start', guarded('account-cloud-link-start', (_event, provider) => accountService.startCloudOAuth(provider)));
     ipcMain.handle('account-cloud-disconnect', guarded('account-cloud-disconnect', (_event, provider) => accountService.disconnectPortableCloud(provider)));

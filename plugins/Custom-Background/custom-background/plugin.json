@@ -1,0 +1,74 @@
+{
+    "id": "custom-background",
+    "name": "Custom Background",
+    "version": "1.3.0",
+    "author": "Aseoriy",
+    "description": "Use any picture, GIF or video as Sail's background, from this PC or a link, with fit, crop, dimming, blur, color, text color and motion options. Can cover the whole window. Needs Sail 6.1.0 or newer.",
+    "main": "index.js",
+    "icon": "image",
+    "platforms": ["win32", "linux"],
+    "settings": [
+        { "type": "heading", "label": "Picture or video" },
+        { "id": "source", "type": "select", "label": "Use", "default": "file", "keepOnReset": true,
+          "options": [
+              { "value": "file", "label": "A file on this PC" },
+              { "value": "link", "label": "A link" }
+          ] },
+        { "id": "image", "type": "image", "media": "any", "keepOnReset": true, "label": "File", "description": "A picture (PNG, JPG, WebP, AVIF, BMP), a GIF or a video (MP4, WebM, MOV, MKV) on this PC. Leave it empty to use your theme's background.", "default": "" },
+        { "id": "link", "type": "text", "keepOnReset": true, "label": "Link", "description": "A direct https link to a picture, GIF or video, like https://example.com/wallpaper.mp4. Links to web pages (YouTube and so on) do not work.", "default": "", "maxLength": 500 },
+
+        { "type": "heading", "label": "Fit and crop" },
+        { "id": "fit", "type": "select", "label": "Fit", "default": "cover",
+          "options": [
+              { "value": "cover", "label": "Fill (crop to fill the window)" },
+              { "value": "contain", "label": "Fit (show the whole picture)" },
+              { "value": "stretch", "label": "Stretch" },
+              { "value": "center", "label": "Center (original size)" },
+              { "value": "tile", "label": "Tile (pictures only)" }
+          ] },
+        { "id": "position", "type": "select", "label": "Anchor", "description": "Which part stays in view when it is cropped.", "default": "center",
+          "options": [
+              { "value": "center", "label": "Center" },
+              { "value": "top", "label": "Top" },
+              { "value": "bottom", "label": "Bottom" },
+              { "value": "left", "label": "Left" },
+              { "value": "right", "label": "Right" }
+          ] },
+        { "id": "zoom", "type": "number", "label": "Zoom", "description": "Zoom in to crop off edges, like a taskbar caught in a screenshot.", "default": 100, "min": 100, "max": 300, "step": 5, "slider": true },
+        { "id": "moveX", "type": "number", "label": "Move left / right", "description": "After zooming in, picks which part shows.", "default": 0, "min": -50, "max": 50, "step": 1, "slider": true },
+        { "id": "moveY", "type": "number", "label": "Move up / down", "default": 0, "min": -50, "max": 50, "step": 1, "slider": true },
+
+        { "type": "heading", "label": "Look" },
+        { "id": "dim", "type": "number", "label": "Darken", "description": "Keeps text readable on bright pictures.", "default": 35, "min": 0, "max": 90, "step": 5, "slider": true },
+        { "id": "blur", "type": "number", "label": "Blur", "default": 0, "min": 0, "max": 40, "step": 1, "slider": true },
+        { "id": "saturation", "type": "number", "label": "Color strength", "description": "0 is black and white, 100 is the picture as it is.", "default": 100, "min": 0, "max": 200, "step": 5, "slider": true },
+        { "id": "tint", "type": "number", "label": "Accent tint", "description": "Washes the picture with your theme's accent color.", "default": 0, "min": 0, "max": 60, "step": 5, "slider": true },
+        { "id": "glow", "type": "toggle", "label": "Keep the glass glow", "description": "Leave the theme's colored glow on top of the picture (glass mode).", "default": false },
+
+        { "type": "heading", "label": "Text" },
+        { "id": "textInvert", "type": "toggle", "label": "Invert text color", "description": "Dark text for a light picture. Or pick any color with the color wheel beside it. Text on buttons, covers, dialogs and solid panels stays as it is.", "default": false },
+        { "id": "textColor", "type": "color", "label": "Text color", "beside": "textInvert", "default": "" },
+
+        { "type": "heading", "label": "Cover the whole window" },
+        { "id": "cover", "type": "toggle", "label": "Show behind every panel", "description": "Makes the title bar, sidebars, menus and bars see-through too, whatever the layout. Pop-ups and dialogs stay as they are.", "default": false },
+        { "id": "panelOpacity", "type": "number", "label": "Panel color", "description": "How much of each panel's own color stays. 0 is fully see-through.", "default": 45, "min": 0, "max": 100, "step": 5, "slider": true },
+        { "id": "frost", "type": "toggle", "label": "Frosted panels", "description": "Blurs the background behind panels so their text stays readable.", "default": true },
+
+        { "type": "heading", "label": "Video" },
+        { "id": "sound", "type": "toggle", "label": "Play sound", "default": false },
+        { "id": "volume", "type": "number", "label": "Volume", "default": 30, "min": 0, "max": 100, "step": 5, "slider": true },
+        { "id": "pauseInGame", "type": "toggle", "label": "Pause while a game is running", "default": true },
+        { "id": "pauseHidden", "type": "toggle", "label": "Pause when Sail is minimized", "default": true },
+
+        { "type": "heading", "label": "Where and how" },
+        { "id": "gamePages", "type": "toggle", "label": "Show on game pages", "description": "Off shows the theme's background on a game's own page, behind its art.", "default": true },
+        { "id": "drift", "type": "toggle", "label": "Drift", "description": "Slowly pans around the picture while zooming in and out. Off when Sail's reduced animations are on.", "default": false },
+        { "id": "driftSpeed", "type": "select", "label": "Drift speed", "default": "normal",
+          "options": [
+              { "value": "gentle", "label": "Gentle" },
+              { "value": "normal", "label": "Normal" },
+              { "value": "lively", "label": "Lively" }
+          ] },
+        { "id": "fade", "type": "toggle", "label": "Fade in new pictures", "default": true }
+    ]
+}

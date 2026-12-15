@@ -52,12 +52,16 @@ const { exeIcon } = require('./runtime/exeIcon');
 const { registerAutostartIpc } = require('./runtime/linuxAutostart');
 const { registerLinuxProtocolIpc, DESKTOP_ID } = require('./runtime/linuxProtocol');
 const { registerLocalDesktopIpc } = require('./runtime/localDesktop');
+const { registerImageLinkIpc } = require('./runtime/imageLinks');
 const launcherUpdate = require('./runtime/launcherUpdate');
 const { RecoveryJournal } = require('./runtime/recoveryJournal');
 const { ActivityMonitor } = require('./runtime/activityMonitor');
 const { createControllerActivity } = require('./runtime/controllerActivity');
 const { DownloadJobDirectoryRegistry } = require('./runtime/downloadJobCleanup');
 const { registerDownloadCancellationIpc } = require('./runtime/downloadIpc');
+const { Aria2DaemonPool, ARIA2_EXE_SHA256, ARIA2_ZIP_SHA256, runDownload: runAria2RpcDownload } = require('./runtime/aria2Rpc');
+const { DownloadQueueStore } = require('./runtime/downloadQueueStore');
+const { checkArchivesBeforeExtract, ensureFreeSpace } = require('./runtime/downloadPreflight');
 const { BrowserDownloadIntentRegistry, createBrowserWillDownloadHandler, createPrepareBrowserDownloadHandler } = require('./runtime/browserDownloadIntents');
 const {
     ManagedVerificationCoordinator,
@@ -1564,6 +1568,34 @@ async function removeLinuxGameEnvironment(gameId, scope, removeSailData) {
     return { warning: warnings.join(' ') };
 }
 
+// Game page stats strip: size on disk. Main picks the folder from the library itself (the Sail
+// install folder for downloaded games, otherwise the executable's folder); the page only names the game.
+const installSizeCache = new Map();
+ipcMain.handle('game-install-size', async (_event, payload) => {
+    const input = exactGateAPayload(payload, ['gameId'], 'Install size');
+    const store = gateAProfileStore();
+    const scope = store.authorityScope(input.gameId);
+    const install = store.capabilityStore.latest('filesystem', scope, item => item.details && item.details.kind === 'game-install');
+    let executablePath = '';
+    try { executablePath = String(store.localExecutionSetup(input.gameId).details.executablePath || ''); } catch (_) {}
+    const { measureFolder, sizeRootFor } = require('./runtime/folderSize');
+    const target = sizeRootFor({ installRoot: install && install.details && install.details.rootPath || '', executablePath, homeDirectory: os.homedir() });
+    if (!target) return { available: false };
+    const resolved = target.root;
+    const kind = target.kind;
+    const cached = installSizeCache.get(resolved);
+    if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.result;
+    try {
+        const measured = await measureFolder(resolved);
+        const result = { available: true, kind, bytes: measured.bytes, partial: measured.partial };
+        installSizeCache.set(resolved, { at: Date.now(), result });
+        if (installSizeCache.size > 200) installSizeCache.delete(installSizeCache.keys().next().value);
+        return result;
+    } catch (_) {
+        return { available: false };
+    }
+});
+
 ipcMain.handle('uninstall-downloaded-game', async (_event, payload) => {
     const input = exactGateAPayload(payload, [
         'gameId', 'capabilityId', 'expectedRevision', 'removeSailData', 'keepSailData'
@@ -2491,6 +2523,7 @@ ipcMain.on('move-to-display-fullscreen', (e, displayId) => {
 });
 
 registerLocalDesktopIpc({ ipcMain, dialog, shell, BrowserWindow });
+registerImageLinkIpc({ ipcMain, net, app });
 
 // --- Plugin Manager IPC Handlers ---
 // Archives the person just chose in the file picker may be unpacked even though they live outside Sail's folders.
@@ -3273,6 +3306,12 @@ async function resolveSteamMetadataForDownload(gameName, sourceId) {
 const ARIA2_DL_URL = 'https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip';
 const DL_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 let aria2BinPath = null;
+// One shared aria2 daemon (plus rare lanes for global-only options) for every Windows download.
+let aria2Pool = null;
+// Download speed limit in KiB/s from Downloads settings; null until the renderer sends it.
+let downloadSpeedLimitKiB = null;
+// True while a game is running and "Pause downloads while playing" is on (sent by the renderer).
+let downloadsHeldForGame = false;
 const activeDownloads = new Map(); // id -> { proc, dir, meta }
 const debridRetryLinks = new DebridRetryLinkStore();
 const downloadQuarantineCatalog = new DownloadQuarantineCatalog({
@@ -3280,6 +3319,32 @@ const downloadQuarantineCatalog = new DownloadQuarantineCatalog({
 });
 const downloadJobDirectories = new DownloadJobDirectoryRegistry({ quarantineCatalog: downloadQuarantineCatalog });
 const downloadWork = createDownloadWorkCoordinator(downloadJobDirectories);
+// The download queue survives a restart (renderer owns the list; main owns staging folders).
+const downloadQueueStore = new DownloadQueueStore({ filePath: path.join(app.getPath('userData'), 'download-queue.json') });
+// Windows: a download that was running or paused when Sail closed continues in its own staging
+// folder, with its partial files and aria2 control files. The folder must be the exact one
+// recorded by main (same identity), or the download starts fresh. Linux keeps its own records.
+function restoreSavedDownloadJob(id) {
+    if (process.platform !== 'win32' || downloadJobDirectories.get(id)) return false;
+    const saved = downloadQueueStore.folderFor(id);
+    if (!saved) return false;
+    const { fileIdentity, identityMatches } = require('./security/capabilityStore');
+    try {
+        downloadJobDirectories.restore(id, {
+            gameName: saved.gameName, installDir: saved.installDir,
+            defaultRoot: path.join(app.getPath('userData'), 'SailDownloads'),
+            directory: saved.folder,
+            matchesIdentity: folder => folder === saved.folder && identityMatches(saved.identity, fileIdentity(folder, 'directory'))
+        });
+        return true;
+    } catch (error) {
+        console.warn('[downloads] a saved download could not continue in its folder:', error && error.message);
+        downloadQueueStore.forgetFolder(id);
+        return false;
+    }
+}
+ipcMain.handle('download-queue-load', () => downloadQueueStore.load());
+ipcMain.handle('download-queue-save', (e, entries) => downloadQueueStore.save(entries));
 function getLinuxDownloads() {
     if (process.platform !== 'linux' || !platformSupport.features.downloads.available) throw Error('Linux downloads are unavailable in this platform mode.');
     if (!linuxDownloads) linuxDownloads = new (require('./runtime/linuxDownloads').LinuxDownloads)({
@@ -3354,7 +3419,9 @@ registerLinuxDownloadHandle('linux-download-resume', (event, payload) => {
     return getLinuxDownloads().resume(event, input.id);
 });
 registerLinuxDownloadHandle('linux-download-discard', (event, payload) => {
-    const input = exactGateAPayload(payload, ['id'], 'Remove unfinished download'); return getLinuxDownloads().discard(event, input);
+    const input = exactGateAPayload(payload, ['id', 'deleteFiles'], 'Remove unfinished download');
+    if (typeof input.id !== 'string' || (input.deleteFiles !== undefined && typeof input.deleteFiles !== 'boolean')) throw Error('Invalid download.');
+    return getLinuxDownloads().discard(event, input);
 });
 registerLinuxDownloadHandle('linux-download-open', async (_event, payload) => {
     const input = exactGateAPayload(payload, ['id'], 'Open retained download'), downloads = getLinuxDownloads();
@@ -3446,22 +3513,37 @@ function findFileRecursive(dir, fileName, depth = 0) {
     return null;
 }
 
+function sha256OfFile(file) {
+    return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
 async function ensureAria2(wc) {
     if (aria2BinPath && fs.existsSync(aria2BinPath)) return aria2BinPath;
     const binDir = path.join(app.getPath('userData'), 'bin');
     const target = path.join(binDir, 'aria2c.exe');
-    if (fs.existsSync(target)) { aria2BinPath = target; return target; }
+    if (fs.existsSync(target)) {
+        // Only the pinned aria2 build runs. A changed or different copy is replaced.
+        if (sha256OfFile(target) === ARIA2_EXE_SHA256) { aria2BinPath = target; return target; }
+        if (aria2Pool) { await aria2Pool.shutdown(); aria2Pool = null; }
+        fs.unlinkSync(target);
+    }
     if (!fs.existsSync(binDir)) fs.mkdirSync(binDir, { recursive: true });
     if (wc) wc.send('download-engine-status', { state: 'installing', label: 'Setting up download engine (first run)...' });
     const zipPath = path.join(binDir, 'aria2.zip');
-    await dlHttpToFile(ARIA2_DL_URL, zipPath);
     const extractDir = path.join(binDir, '_aria2_extract');
-    await new Promise((res, rej) => _7z.unpack(zipPath, extractDir, (err) => err ? rej(err) : res()));
-    const found = findFileRecursive(extractDir, 'aria2c.exe');
-    if (!found) throw new Error('aria2c.exe missing after extraction');
-    fs.copyFileSync(found, target);
-    try { fs.rmSync(extractDir, { recursive: true, force: true }); } catch (e) {}
-    try { fs.unlinkSync(zipPath); } catch (e) {}
+    const integrityError = () => new Error('The download engine failed its integrity check, so Sail did not use it. Check your connection and try again.');
+    try {
+        await dlHttpToFile(ARIA2_DL_URL, zipPath);
+        if (sha256OfFile(zipPath) !== ARIA2_ZIP_SHA256) throw integrityError();
+        await new Promise((res, rej) => _7z.unpack(zipPath, extractDir, (err) => err ? rej(err) : res()));
+        const found = findFileRecursive(extractDir, 'aria2c.exe');
+        if (!found) throw new Error('aria2c.exe missing after extraction');
+        if (sha256OfFile(found) !== ARIA2_EXE_SHA256) throw integrityError();
+        fs.copyFileSync(found, target);
+    } finally {
+        try { fs.rmSync(extractDir, { recursive: true, force: true }); } catch (e) {}
+        try { fs.unlinkSync(zipPath); } catch (e) {}
+    }
     aria2BinPath = target;
     return target;
 }
@@ -4708,6 +4790,17 @@ async function debridUnrestrict(link, options) {
 ipcMain.on('set-debrid-cache-enabled', (e, on) => {
     debridCacheEnabled = (on !== false);
     if (!debridCacheEnabled) debridCache.clear();
+});
+// Downloads settings → speed limit (KiB/s, 0 = unlimited). One limit covers every transfer.
+// A game started or stopped: Windows transfers pause in place (nothing is resolved again) and continue after.
+ipcMain.on('set-downloads-held', (e, held) => {
+    downloadsHeldForGame = held === true;
+    if (aria2Pool) aria2Pool.setHeld(downloadsHeldForGame).catch(() => {});
+});
+ipcMain.on('set-download-speed-limit', (e, kib) => {
+    const value = Number(kib);
+    downloadSpeedLimitKiB = Number.isFinite(value) && value > 0 ? Math.min(Math.round(value), 10 * 1024 * 1024) : 0;
+    if (aria2Pool) aria2Pool.setSpeedLimit(downloadSpeedLimitKiB).catch(() => {});
 });
 ipcMain.on('set-debrid-config', (e, cfg) => {
     cfg = cfg || {};
@@ -5975,7 +6068,20 @@ async function postProcessDownloadBody(dir, opts, work) {
     const archives = initialScan.archives;
 
     let archiveValidationFailed = false;
+    // Before extracting anything: are zip/7z archives intact, and is there room for what they unpack to?
+    let extractPreflight = { ok: true };
     if (opts.autoExtract !== false && archives.length) {
+        extractPreflight = await checkArchivesBeforeExtract({
+            archives, destination: dir, sevenZip: _7z.getConfig().binaryPath, run: runOwnedChildProcess, work,
+            listRar: (archive, owned) => runOwnedWorker(ARCHIVE_EXTRACT_WORKER, { operation: 'list', archivePath: archive }, owned)
+                .then(listing => listing && listing.unpackedBytes)
+        });
+        if (!extractPreflight.ok) {
+            archiveValidationFailed = true;
+            result.warning = extractPreflight.message;
+        }
+    }
+    if (opts.autoExtract !== false && archives.length && extractPreflight.ok) {
         const extractTo = path.join(dir, '_game');
         let extractErr = null;
         for (const arc of archives) {
@@ -6099,115 +6205,37 @@ function cleanPartial(dir, file) {
     } catch (e) {}
 }
 
-// Download a single resolved file with aria2. Resolves on exit 0, rejects otherwise.
-// `file` is { url, kind, headers?, name? }. `ctl` lets cancel() kill the process.
-function runAria2Download(aria2, file, dir, opts, ctl, onProgress) {
-    return new Promise((resolve, reject) => {
-        const torrentTarget = file.relativePath ? torrentDownloadTarget(dir, file.relativePath, { createDirectories: true }) : null;
-        // Some hosts hand out single-use token URLs (fuckingfast) - parallel
-        // connections/resume break them, so cap connections for those.
-        const conns = file.maxConn || 16;
-        const args = [
-            file.url, '--dir=' + (torrentTarget ? torrentTarget.directory : dir), '--summary-interval=1', '--console-log-level=warn',
-            '--allow-overwrite=true', '--auto-file-renaming=false', '--continue=true',
-            // Mark NTFS files sparse before parallel segments write at high offsets.
-            // With 'none', Windows fills the gaps with zeros, which can block aria2
-            // (including progress and cancellation) while a large file grows.
-            '--file-allocation=trunc',
-            // Pause stops aria2 with a hard kill on Windows, so it never writes its control file on exit.
-            // Saving progress every second lets Resume continue instead of starting over.
-            '--auto-save-interval=1',
-            '--max-connection-per-server=' + conns, '--split=' + conns, '--min-split-size=1M', '--check-certificate=true',
-            '--max-tries=3', '--retry-wait=3', '--connect-timeout=30', '--timeout=60',
-            '--user-agent=' + DL_UA
-        ];
-        // FuckingFast advertises IPv6 even where it doesn't work, and aria2 then fails with
-        // WSAEADDRNOTAVAIL instead of trying IPv4. Only for this host.
-        if (file.disableIpv6 === true) args.push('--disable-ipv6=true');
-        // Only pass --out with a real filename. The link name is often just the host
-        // ("fuckingfast.co"), so otherwise let aria2 use Content-Disposition.
-        const VALID_EXT = /\.(zip|rar|7z|bin|iso|exe|msi|cab|pkg|001|002|003|004|005|part\d+|r\d{2}|z\d{2})$/i;
-        const outName = safeOutName(file.name || '');
-        if (torrentTarget) args.push('--out=' + torrentTarget.name);
-        else if (file.kind !== 'magnet' && outName && VALID_EXT.test(outName)) args.push('--out=' + outName);
-        if (file.kind === 'magnet') { args.push('--seed-time=0', '--bt-stop-timeout=180', '--bt-max-peers=80'); }
-        if (opts.maxSpeed && Number(opts.maxSpeed) > 0) args.push('--max-overall-download-limit=' + Math.round(Number(opts.maxSpeed)) + 'K');
-        // per-host auth headers (array of "Key: Value" strings), or legacy {Cookie}
-        if (Array.isArray(file.headers)) { file.headers.forEach(h => { if (h) args.push('--header=' + h); }); }
-        else if (file.headers && file.headers.Cookie) { args.push('--header=Cookie: ' + file.headers.Cookie); }
-        const dnsServers = Array.isArray(file.dnsServers)
-            ? file.dnsServers.filter(server => nodeNet.isIP(String(server || ''))).slice(0, 4)
-            : [];
-        if (dnsServers.length) {
-            args.push('--async-dns=true', '--async-dns-server=' + dnsServers.join(','));
-        }
+function getAria2Pool(aria2) {
+    if (!aria2Pool || aria2Pool.options.binPath !== aria2) {
+        aria2Pool = new Aria2DaemonPool({ binPath: aria2, speedLimit: downloadSpeedLimitKiB || 0, held: downloadsHeldForGame });
+    }
+    return aria2Pool;
+}
 
-        const proc = spawn(aria2, args, { windowsHide: true });
-        ctl.proc = proc;
-        let buf = '';
-        let diagnosticTail = '';
-        let sawTransferProgress = false;
-        const startingLabel = file.kind === 'magnet'
-            ? 'Connecting to torrent peers and fetching file metadata…'
-            : 'Connecting to the host and preparing the file…';
-        try { onProgress({ phase: 'starting', percent: 0, label: startingLabel }); } catch (_) {}
-        const slowStartTimer = setTimeout(() => {
-            if (sawTransferProgress || ctl.cancelled || ctl.paused) return;
-            const label = file.kind === 'magnet'
-                ? 'Still fetching torrent metadata — peer availability controls this step…'
-                : 'The link is ready — waiting for the host to send the first bytes…';
-            try { onProgress({ phase: 'starting', percent: 0, label }); } catch (_) {}
-        }, 8000);
-        const onData = (data) => {
-            const chunk = data.toString();
-            buf += chunk;
-            diagnosticTail = (diagnosticTail + chunk).slice(-4096);
-            const lines = buf.split(/\r|\n/);
-            buf = lines.pop();
-            for (const line of lines) {
-                const mm = line.match(/\[#\w+\s+([\d.]+\s*[KMGT]?i?B)\/([\d.]+\s*[KMGT]?i?B)\((\d+)%\).*?DL:\s*([\d.]+\s*[KMGT]?i?B)(?:.*?ETA:\s*(\S+?))?\]/);
-                if (mm) {
-                    sawTransferProgress = true;
-                    clearTimeout(slowStartTimer);
-                    // Stop the owned transfer before asking the renderer. The
-                    // paused close path cannot reach extraction or installation.
-                    if (opts.checkWholeDownloadSize && pauseForDownloadSize(ctl, opts, DownloadSizeLogic.downloadSizeBytes(mm[2]))) return;
-                    onProgress({
-                        phase: 'downloading',
-                        downloaded: mm[1].replace(/\s/g, ''), total: mm[2].replace(/\s/g, ''),
-                        percent: Number(mm[3]), speed: mm[4].replace(/\s/g, ''), eta: mm[5] || ''
-                    });
-                }
-            }
-        };
-        proc.stdout.on('data', onData);
-        proc.stderr.on('data', onData);
-        proc.on('error', error => { clearTimeout(slowStartTimer); reject(error); });
-        proc.on('close', (code) => {
-            clearTimeout(slowStartTimer);
-            ctl.proc = null;
-            if (ctl.cancelled) return reject(new Error('Cancelled'));
-            // Pause = kill aria2 but keep the partial file + .aria2 control file so a later
-            // resume continues from where it stopped (aria2 --continue). Don't treat as an error.
-            if (ctl.paused) return reject(new Error('Paused'));
-            if (code === 0) return resolve();
-            const safeDiagnostic = diagnosticTail
-                .replace(/https?:\/\/\S+/gi, '[url]')
-                .replace(/[\r\n]+/g, ' ')
-                .replace(/\s+/g, ' ')
-                .trim()
-                .slice(-1000);
-            if (safeDiagnostic) console.warn(`[download-resolver] aria2 exit ${code}: ${safeDiagnostic}`);
-            // Translate the common aria2 exit codes into something a user can act on.
-            // 22 = the host returned an HTTP 4xx/5xx (rate-limited, expired, or captcha-walled).
-            let msg = 'aria2 exit ' + code;
-            if (code === 22) msg = 'The file host returned an error (HTTP 4xx/5xx). The link is usually rate-limited, expired, or behind a captcha — try another host or "Open game page".';
-            else if (code === 3) msg = 'The file no longer exists on the host (404). Try another host or "Open game page".';
-            else if (code === 8) msg = 'The host dropped the connection and the link can\'t be resumed. Retrying with a fresh link…';
-            else if (code === 9) msg = 'Not enough disk space to finish the download.';
-            const err = new Error(msg); err.aria2Code = code;
-            reject(err);
-        });
+// Download a single resolved file through the shared aria2 daemon. Resolves when the file is
+// complete, rejects otherwise. `file` is { url, kind, headers?, name? }. ctl.proc.kill() stops it.
+async function runAria2Download(aria2, file, dir, opts, ctl, onProgress) {
+    const torrentTarget = file.relativePath ? torrentDownloadTarget(dir, file.relativePath, { createDirectories: true }) : null;
+    // Only pass a file name with a real extension. The link name is often just the host
+    // ("fuckingfast.co"), so otherwise let aria2 use Content-Disposition.
+    const VALID_EXT = /\.(zip|rar|7z|bin|iso|exe|msi|cab|pkg|001|002|003|004|005|part\d+|r\d{2}|z\d{2})$/i;
+    const outName = safeOutName(file.name || '');
+    let out = '';
+    if (torrentTarget) out = torrentTarget.name;
+    else if (file.kind !== 'magnet' && outName && VALID_EXT.test(outName)) out = outName;
+    const pool = getAria2Pool(aria2);
+    // Older renderers only send the limit with each download.
+    if (downloadSpeedLimitKiB === null && opts.maxSpeed !== undefined) await pool.setSpeedLimit(Number(opts.maxSpeed) || 0);
+    return runAria2RpcDownload({
+        pool, file, ctl, onProgress, userAgent: DL_UA,
+        target: { dir: torrentTarget ? torrentTarget.directory : dir, out },
+        // Stop the owned transfer before asking the renderer. The paused path cannot
+        // reach extraction or installation.
+        onTotal: (totalBytes, doneBytes) => {
+            // Each file's real size: is there room for what's left of it?
+            ensureFreeSpace(dir, totalBytes - doneBytes, 'for this download');
+            return !!opts.checkWholeDownloadSize && pauseForDownloadSize(ctl, opts, totalBytes);
+        }
     });
 }
 
@@ -6559,6 +6587,7 @@ ipcMain.handle('download-game', async (e, opts) => {
     let failedSourceIndex = -1;
     let failedSourceUrl = '';
     try {
+        restoreSavedDownloadJob(id);
         job = beginDownloadJob(id, opts);
         continuation = await downloadJobDirectories.beginAttempt(job);
         ctl.job = job;
@@ -6622,6 +6651,20 @@ ipcMain.handle('download-game', async (e, opts) => {
         const aria2 = await ensureAria2(wc);
         const dir = await downloadJobDirectories.ensureDirectory(continuation);
         ctl.dir = dir;
+        if (process.platform === 'win32') {
+            try {
+                downloadQueueStore.rememberFolder(id, dir, require('./security/capabilityStore').fileIdentity(dir, 'directory'),
+                    { gameName: opts.gameName, installDir: opts.installDir || '' });
+            } catch (error) { console.warn('[downloads] could not record the staging folder:', error && error.message); }
+        }
+        // Room for the download before anything is fetched (size from the source page). A resumed
+        // download already has part of it on disk; the per-file check covers that case exactly.
+        {
+            const reportedBytes = DownloadSizeLogic.downloadSizeBytes(opts.reportedDownloadBytes);
+            let resumingPartial = false;
+            try { resumingPartial = fs.readdirSync(dir).length > 0; } catch (_) {}
+            if (reportedBytes && !resumingPartial) ensureFreeSpace(dir, reportedBytes, 'for this download');
+        }
 
         // Keep the cover destination ready; the actual write is serialized as owned job work
         // after the payload so cancellation can never quarantine while it is still writing.
@@ -6735,7 +6778,9 @@ ipcMain.handle('download-game', async (e, opts) => {
                                 progressScope: sourceTotal > 1 || sourceFiles.length > 1 ? 'file' : 'download',
                                 file: resolvedIndex + 1, fileCount: sourceFiles.length,
                                 part: sourceIndex + 1, partCount: sourceTotal, downloaded: p.downloaded, total: p.total,
-                                speed: p.speed, eta: p.eta,
+                                speed: p.speed, eta: p.eta, held: p.held === true,
+                                // Exact counts for the whole-job progress (the labels above are rounded).
+                                downloadedBytes: p.downloadedBytes, totalBytes: p.totalBytes, speedBytes: p.speedBytes,
                                 cached: file.debridCached === true,
                                 debridService: file.debridService || '',
                                 label: p.label || retryLabel
@@ -6747,6 +6792,8 @@ ipcMain.handle('download-game', async (e, opts) => {
                     } catch (e) {
                         lastErr = e;
                         if (ctl.cancelled || ctl.paused || /cancelled|paused/i.test(e.message)) throw e;
+                        // A full disk won't fix itself on a retry; the partial file is kept for Retry.
+                        if (e && e.diskSpace) throw e;
                         if (e && e.gofileTransferInvalid) throw e;
                         if (file.requiresFreshVerification === true) {
                             cleanPartial(dir, file);
@@ -7008,6 +7055,8 @@ registerDownloadCancellationIpc({ handle(channel, handler) {
     ipcMain.handle(channel, async (event, id) => {
         const saved = process.platform === 'linux' ? await linuxDownloads?.cancelSaved(event, String(id)) : null;
         if (process.platform === 'linux') linuxDownloads?.cancelPaused(String(id));
+        // A download kept from before a restart is taken back first, so cancelling cleans up its folder.
+        if (!saved) restoreSavedDownloadJob(String(id));
         return saved || handler(event, id);
     });
 } }, {
@@ -7279,6 +7328,8 @@ else {
     // Electron has closed the windows and quitting is final.
     app.once('will-quit', () => {
         debridRetryLinks.clear();
+        // aria2 also watches Sail's process and exits with it if this cannot finish.
+        if (aria2Pool) { aria2Pool.shutdown().catch(() => {}); aria2Pool = null; }
         if (achievementService) achievementService.dispose();
         if (nativeProvider) nativeProvider.dispose();
         protonManager?.downloads?.dispose();
@@ -7345,6 +7396,13 @@ else {
             validateSteamAppId: isLocallyInstalledSteamAppId,
             onSessionChanged: notifySailHubGuestAuthChange
         });
+        // Sail Cloud ended this PC's sign-in while Sail was open: tell the window so it can say why.
+        if (accountServices && accountServices.accountService) {
+            accountServices.accountService.onSignedOutNotice = () => {
+                if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('account-signed-out-notice');
+                notifySailHubGuestAuthChange();
+            };
+        }
         maintenanceService = registerMaintenanceIpc({
             app, ipcMain: supportedIpcMain, BrowserWindow, dialog, shell, providerEnabled: platformSupport.features.maintenance.available,
             findExecutable: findBestExe, authorizeIpcEvent,

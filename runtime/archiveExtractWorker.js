@@ -9,6 +9,17 @@ const unrar = require('node-unrar-js');
     try {
         const archivePath = String(workerData && workerData.archivePath || '');
         const targetPath = String(workerData && workerData.targetPath || '');
+        // Listing reads only the headers: how much the archive unpacks to, for the free-space check.
+        if (workerData && workerData.operation === 'list') {
+            if (!archivePath) throw new Error('RAR worker received an incomplete listing request.');
+            const lister = await unrar.createExtractorFromFile({ filepath: archivePath });
+            let unpackedBytes = 0;
+            for (const header of lister.getFileList().fileHeaders) {
+                if (!header.flags || !header.flags.directory) unpackedBytes += Number(header.unpSize) || 0;
+            }
+            parentPort.postMessage({ ok: true, result: { unpackedBytes } });
+            return;
+        }
         if (!archivePath || !targetPath) throw new Error('RAR worker received an incomplete extraction request.');
 
         const extractor = await unrar.createExtractorFromFile({ filepath: archivePath, targetPath });

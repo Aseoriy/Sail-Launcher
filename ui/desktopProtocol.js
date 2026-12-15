@@ -18,19 +18,31 @@ function installDesktopProtocol({ document, ipc, getSupport, notice }) {
     async function initialize() {
         const support = getSupport();
         if (support.platform !== 'linux' || support.isolated) return;
-        const host = document.getElementById('tab-system');
+        // A row in System › Startup & closing; older layouts just get a block at the end of the tab.
+        const group = document.getElementById('systemIntegrationGroup');
+        const host = group || document.getElementById('tab-system');
         if (!host) return;
         const block = document.createElement('div');
-        block.style.marginBottom = '20px';
         const button = document.createElement('button');
         button.id = 'registerSailLinksBtn';
         button.type = 'button';
-        button.textContent = 'Use Sail Launcher for Sail links';
-        const status = document.createElement('p');
+        button.textContent = group ? 'Use Sail' : 'Use Sail Launcher for Sail links';
+        const status = document.createElement(group ? 'span' : 'p');
         status.id = 'sailLinksStatus';
         status.setAttribute('role', 'status');
-        status.style.cssText = 'font-size:12px;margin-top:8px;';
-        block.append(button, status);
+        if (group) {
+            block.className = 'acct-row';
+            const copy = document.createElement('div'), title = document.createElement('strong'), control = document.createElement('div');
+            copy.className = 'acct-row-copy'; control.className = 'acct-row-control';
+            title.textContent = 'Sail links';
+            button.className = 'outline';
+            copy.append(title, status); control.append(button);
+            block.append(copy, control);
+        } else {
+            block.style.marginBottom = '20px';
+            status.style.cssText = 'font-size:12px;margin-top:8px;';
+            block.append(button, status);
+        }
         host.append(block);
         button.disabled = true;
         if (!support.features.desktopIntegration.available) {
