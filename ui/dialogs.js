@@ -65,6 +65,7 @@
         const card = document.createElement('section');
         card.className = 'sail-dialog-card';
         card.dataset.tone = tone;
+        card.dataset.kind = kind;
         card.setAttribute('role', kind === 'alert' ? 'alertdialog' : 'dialog');
         card.setAttribute('aria-modal', 'true');
 
@@ -118,6 +119,83 @@
             copy.appendChild(choiceList);
         }
 
+        // kind 'pick': a list to tick (with a filter when it is long). Answers with the picked values, or null.
+        const pickRows = [];
+        let pickCount = null;
+        let pickFilter = null;
+        if (kind === 'pick') {
+            const items = (Array.isArray(options.items) ? options.items : []).filter(item => item && item.value != null);
+            const tools = document.createElement('div');
+            tools.className = 'sail-pick-tools';
+            if (items.length > 6) {
+                pickFilter = document.createElement('input');
+                pickFilter.className = 'sail-dialog-input sail-pick-filter';
+                pickFilter.type = 'search';
+                pickFilter.placeholder = options.filterPlaceholder || 'Filter…';
+                pickFilter.setAttribute('aria-label', options.filterPlaceholder || 'Filter');
+                tools.appendChild(pickFilter);
+            }
+            const bulk = (text, checked) => {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'sail-pick-bulk';
+                button.textContent = text;
+                // Acts on what the filter shows, so "Select all" after typing a name picks just those.
+                button.addEventListener('click', () => {
+                    pickRows.forEach(row => { if (!row.button.disabled && !row.button.hidden) setPicked(row, checked); });
+                    updatePickCount();
+                });
+                return button;
+            };
+            const selectAll = bulk('Select all', true);
+            const selectNone = bulk('Select none', false);
+            pickCount = document.createElement('span');
+            pickCount.className = 'sail-pick-count';
+            tools.append(selectAll, selectNone, pickCount);
+
+            const list = document.createElement('div');
+            list.className = 'sail-pick-list';
+            list.setAttribute('role', 'group');
+            items.forEach(item => {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'sail-pick-row';
+                button.setAttribute('role', 'checkbox');
+                button.disabled = !!item.disabled;
+                const box = document.createElement('span');
+                box.className = 'sail-pick-box';
+                box.setAttribute('aria-hidden', 'true');
+                const rowCopy = document.createElement('span');
+                rowCopy.className = 'sail-pick-copy';
+                const label = document.createElement('strong');
+                label.textContent = String(item.label || item.value);
+                rowCopy.appendChild(label);
+                if (item.detail) {
+                    const detail = document.createElement('small');
+                    detail.textContent = String(item.detail);
+                    rowCopy.appendChild(detail);
+                }
+                button.append(box, rowCopy);
+                list.appendChild(button);
+                const row = { button, value: item.value, text: `${item.label || item.value} ${item.detail || ''}`.toLowerCase(), picked: false };
+                setPicked(row, !!item.checked && !item.disabled);
+                button.addEventListener('click', () => { setPicked(row, !row.picked); updatePickCount(); });
+                pickRows.push(row);
+            });
+            if (pickFilter) {
+                pickFilter.addEventListener('input', () => {
+                    const words = pickFilter.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+                    pickRows.forEach(row => { row.button.hidden = !words.every(word => row.text.includes(word)); });
+                });
+            }
+            copy.append(tools, list);
+        }
+        function setPicked(row, picked) {
+            row.picked = picked;
+            row.button.setAttribute('aria-checked', picked ? 'true' : 'false');
+            row.button.classList.toggle('is-picked', picked);
+        }
+
         let input = null;
         if (kind === 'prompt') {
             input = document.createElement('input');
@@ -146,6 +224,14 @@
             primary.textContent = labels(tone, kind, options);
             actions.appendChild(primary);
         }
+        function updatePickCount() {
+            if (kind !== 'pick') return;
+            const count = pickRows.filter(row => row.picked).length;
+            pickCount.textContent = `${count} of ${pickRows.filter(row => !row.button.disabled).length} picked`;
+            primary.disabled = count === 0;
+            primary.textContent = typeof options.confirmText === 'function' ? options.confirmText(count) : (options.confirmText || `Add ${count}`);
+        }
+        updatePickCount();
         card.append(body, actions);
         card.setAttribute('aria-labelledby', title.id);
         layer.appendChild(card);
@@ -167,8 +253,15 @@
             }, 120);
         };
         dialogState.finish = finish;
-        const accept = () => finish(kind === 'prompt' ? input.value : true);
-        const cancel = () => finish(kind === 'prompt' || kind === 'choice' ? null : false);
+        const accept = () => {
+            if (kind === 'pick') {
+                const picked = pickRows.filter(row => row.picked).map(row => row.value);
+                if (picked.length) finish(picked);
+                return;
+            }
+            finish(kind === 'prompt' ? input.value : true);
+        };
+        const cancel = () => finish(kind === 'prompt' || kind === 'choice' || kind === 'pick' ? null : false);
         const onKey = event => {
             if (event.key === 'Escape') { event.preventDefault(); kind === 'alert' ? accept() : cancel(); }
             if (event.key === 'Enter' && event.target && event.target.closest && event.target.closest('.sail-dialog-choice')) {
@@ -177,7 +270,20 @@
                 if (choice) finish(choice.value);
                 return;
             }
+            if (kind === 'pick' && event.key === 'Enter') {
+                // Enter presses the focused button (tick a row, Add...) and never submits from the filter box.
+                if (event.target === pickFilter) event.preventDefault();
+                return;
+            }
             if (event.key === 'Enter' && (!input || event.target === input)) { event.preventDefault(); accept(); }
+            if (event.key === 'Tab' && kind === 'pick') {
+                const focusable = [...card.querySelectorAll('button, input')].filter(element => !element.disabled && !element.hidden);
+                if (!focusable.length) return;
+                const current = focusable.indexOf(document.activeElement);
+                event.preventDefault();
+                focusable[(current + (event.shiftKey ? -1 : 1) + focusable.length) % focusable.length].focus();
+                return;
+            }
             if (event.key === 'Tab') {
                 const focusable = [...choiceButtons.map(item => item.button), cancelButton, primary].filter(Boolean);
                 if (input) focusable.unshift(input);
@@ -192,7 +298,7 @@
         choiceButtons.forEach(choice => choice.button.addEventListener('click', () => finish(choice.value)));
         layer.addEventListener('mousedown', event => { if (event.target === layer && kind !== 'alert') cancel(); });
         document.addEventListener('keydown', onKey, true);
-        requestAnimationFrame(() => (input || choiceButtons[0]?.button || primary || cancelButton)?.focus());
+        requestAnimationFrame(() => (input || pickFilter || pickRows.find(row => !row.button.disabled)?.button || choiceButtons[0]?.button || primary || cancelButton)?.focus());
     }
 
     function enqueue(options) {
@@ -206,6 +312,9 @@
     window.sailConfirm = (message, options = {}) => enqueue(Object.assign({}, options, { kind: 'confirm', message }));
     window.sailPrompt = (message, defaultValue = '', options = {}) => enqueue(Object.assign({}, options, { kind: 'prompt', message, defaultValue }));
     window.sailChoice = (message, choices, options = {}) => enqueue(Object.assign({}, options, { kind: 'choice', message, choices }));
+    // items: [{ value, label, detail, checked, disabled }]. Resolves to the picked values, or null when cancelled.
+    // options.confirmText may be a function of the picked count.
+    window.sailPickList = (message, items, options = {}) => enqueue(Object.assign({}, options, { kind: 'pick', message, items }));
     window.dismissSailAlert = dialogKey => {
         if (activeDialog && activeDialog.kind === 'alert' && activeDialog.finish && (!dialogKey || activeDialog.key === dialogKey)) {
             activeDialog.finish(true);

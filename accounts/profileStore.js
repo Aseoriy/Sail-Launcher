@@ -539,6 +539,27 @@ function normalizeState(input) {
     return input;
 }
 
+// The name and launcher ids an import would store for a scanned row, or null when the row is skipped.
+function discoveredRowIdentity(row) {
+    if (!isPlainObject(row)) return null;
+    const name = String(row.name || '').trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 160);
+    if (!name) return null;
+    return {
+        name,
+        platform: ['steam', 'epic', 'gog'].includes(row.platform) ? row.platform : 'custom',
+        steamAppId: /^[1-9]\d{0,9}$/.test(String(row.steamAppId || '')) ? String(row.steamAppId) : '',
+        epicId: /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(String(row.epicId || '')) ? String(row.epicId) : '',
+        gogId: /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(String(row.gogId || '')) ? String(row.gogId) : ''
+    };
+}
+
+function discoveredRowInLibrary(games, { name, steamAppId, epicId, gogId }) {
+    return games.some(game => steamAppId && game.steamAppId === steamAppId
+        || epicId && game.epicId === epicId
+        || gogId && game.gogId === gogId
+        || !steamAppId && !epicId && !gogId && String(game.name || '').toLocaleLowerCase('en-US') === name.toLocaleLowerCase('en-US'));
+}
+
 class ProfileStore {
     constructor(userDataPath, options = {}) {
         this.userDataPath = path.resolve(userDataPath);
@@ -593,6 +614,26 @@ class ProfileStore {
 
     retainedGamesPath(profileId, libraryId, root = this.root) {
         return path.join(root, 'profiles', profileId, 'device-local', `${libraryId}.retained-games.json`);
+    }
+
+    // How much of each game's Steam play time Sail has already counted, so adding Steam's time again only
+    // adds what is new. Kept on this PC: older Sails refuse game fields they don't know in a synced library.
+    steamPlayImportsPath(profileId, libraryId, root = this.root) {
+        return path.join(root, 'profiles', profileId, 'device-local', `${libraryId}.steam-play-imports.json`);
+    }
+
+    readSteamPlayImports(profileId, libraryId) {
+        const file = this.steamPlayImportsPath(profileId, libraryId);
+        const counted = {};
+        try {
+            const document = fsExtra.readJsonSync(file);
+            if (isPlainObject(document) && isPlainObject(document.counted)) {
+                for (const [gameId, seconds] of Object.entries(document.counted)) {
+                    if (cleanId(gameId, '') === gameId && Number.isFinite(seconds) && seconds >= 0) counted[gameId] = seconds;
+                }
+            }
+        } catch (_) {}
+        return counted;
     }
 
     profilePath(profileId) {
@@ -1093,6 +1134,24 @@ class ProfileStore {
                 && String(game.sourceTitle || game.name || '').trim().toLocaleLowerCase('en-US') === sourceTitle;
         });
         return match ? { retained, record: match } : { retained, record: null };
+    }
+
+    // A game removed from the library keeps its stats in the retained list. Imported again (same Steam,
+    // Epic or GOG ID, or for a game without one the same name and platform), it gets them back.
+    matchingRetainedImportedGame(retained, identity, inLibraryIds) {
+        const name = String(identity.name || '').trim().toLocaleLowerCase('en-US');
+        const records = Object.values(retained.games)
+            .filter(record => !inLibraryIds.has(record.game.id))
+            .sort((left, right) => Date.parse(right.retainedAt) - Date.parse(left.retainedAt));
+        for (const key of ['steamAppId', 'epicId', 'gogId']) {
+            if (!identity[key]) continue;
+            const match = records.find(record => String(record.game[key] || '') === String(identity[key]));
+            if (match) return match;
+        }
+        if (identity.steamAppId || identity.epicId || identity.gogId) return null;
+        return records.find(record => !record.game.steamAppId && !record.game.epicId && !record.game.gogId
+            && String(record.game.platform || '') === String(identity.platform || '')
+            && String(record.game.name || '').trim().toLocaleLowerCase('en-US') === name) || null;
     }
 
     recoverMissingLegacyOverlay() {
@@ -2018,36 +2077,104 @@ class ProfileStore {
         return this.capabilityStore.createDirectoryCapability(this.authorityScope(gameId), targetPath, operation);
     }
 
+    // Steam's play data for the Steam games in this library: one row per game Steam has play time or a
+    // last-played date for. Times are Sail's units: playtime in seconds, lastPlayed in milliseconds.
+    steamPlayDataRows(steamGames = {}) {
+        this.ensureReady();
+        const counted = this.readSteamPlayImports(this.state.activeProfileId, this.state.activeLibraryId);
+        const rows = [];
+        for (const game of this.loadActiveSnapshot().myGames) {
+            const appId = String(game && game.steamAppId || '');
+            const steam = appId && Object.prototype.hasOwnProperty.call(steamGames, appId) ? steamGames[appId] : null;
+            if (!steam) continue;
+            const steamPlaytime = Math.max(0, Math.floor(Number(steam.playtimeMinutes) || 0)) * 60;
+            const steamLastPlayed = Math.max(0, Math.floor(Number(steam.lastPlayed) || 0)) * 1000;
+            if (!steamPlaytime && !steamLastPlayed) continue;
+            rows.push({ gameId: String(game.id), name: String(game.name || ''), steamAppId: appId, steamPlaytime, steamLastPlayed,
+                sailPlaytime: Number(game.playtime) || 0, sailLastPlayed: Number(game.lastPlayed) || 0,
+                steamCounted: counted[String(game.id)] || 0 });
+        }
+        return rows;
+    }
+
+    // Brings Steam's play data in, in one of two ways:
+    // - 'add': Steam's time is added to Sail's, for games played in Sail and in Steam separately (or in Steam
+    //   before Sail). Only Steam time Sail has not counted yet is added, so importing again doesn't double it.
+    // - 'replace': a game keeps whichever play time is bigger, Sail's or Steam's. For games Sail starts through
+    //   Steam, which Steam counts too.
+    // Either way the later last-played date wins.
+    applySteamPlayData(rows = [], { mode = 'replace' } = {}) {
+        this.ensureReady();
+        if (!Array.isArray(rows) || rows.length > 10000) fail('SAIL_PROFILE_INVALID', 'The Steam play data is invalid.');
+        if (mode !== 'add' && mode !== 'replace') fail('SAIL_PROFILE_INVALID', 'Unknown Steam play data mode.');
+        const { activeProfileId: profileId, activeLibraryId: libraryId } = this.state;
+        const current = this.loadActiveSnapshot();
+        const counted = this.readSteamPlayImports(profileId, libraryId);
+        let updated = 0, playtimeAdded = 0, countedChanged = false;
+        for (const row of rows) {
+            const game = current.myGames.find(item => String(item && item.id || '') === String(row && row.gameId || ''));
+            if (!game || String(game.steamAppId || '') !== String(row.steamAppId || '')) continue;
+            const steamPlaytime = Math.max(0, Number(row.steamPlaytime) || 0);
+            const steamLastPlayed = Math.max(0, Number(row.steamLastPlayed) || 0);
+            const sailPlaytime = Number(game.playtime) || 0;
+            let changed = false;
+            const gain = mode === 'add' ? Math.max(0, steamPlaytime - (counted[game.id] || 0)) : Math.max(0, steamPlaytime - sailPlaytime);
+            if (gain > 0) { playtimeAdded += gain; game.playtime = sailPlaytime + gain; changed = true; }
+            // Replace only counts Steam's time when it actually took it.
+            if ((mode === 'add' || gain > 0) && steamPlaytime > (counted[game.id] || 0)) { counted[game.id] = steamPlaytime; countedChanged = true; }
+            if (steamLastPlayed && steamLastPlayed <= Date.now() + 86400000 && steamLastPlayed > (Number(game.lastPlayed) || 0)) { game.lastPlayed = steamLastPlayed; changed = true; }
+            if (changed) updated++;
+        }
+        if (updated) this.captureActiveSnapshot(current);
+        if (countedChanged) this.atomicWrite(this.steamPlayImportsPath(profileId, libraryId), { schemaVersion: 1, counted });
+        return { updated, playtimeAdded, state: this.getState(), snapshot: this.loadActiveSnapshot() };
+    }
+
+    // What an import would do with each scanned row, without adding anything: null for a row it would
+    // skip, otherwise its name, Steam app id and whether the library already has it.
+    previewDiscoveredGames(rows = []) {
+        this.ensureReady();
+        if (!Array.isArray(rows) || rows.length > 5000) fail('SAIL_PROFILE_INVALID', 'The local import result is invalid.');
+        const games = this.loadActiveSnapshot().myGames;
+        return rows.map(row => {
+            const identity = discoveredRowIdentity(row);
+            return identity ? { name: identity.name, steamAppId: identity.steamAppId, inLibrary: discoveredRowInLibrary(games, identity) } : null;
+        });
+    }
+
     registerDiscoveredGames(rows = [], source = 'local-import') {
         this.ensureReady();
         if (!Array.isArray(rows) || rows.length > 5000) fail('SAIL_PROFILE_INVALID', 'The local import result is invalid.');
         const metadataOnly = source === 'steam-import-linux';
         const current = this.loadActiveSnapshot();
         const created = [];
+        const retained = this.readRetainedGames(this.state.activeProfileId, this.state.activeLibraryId);
+        let retainedUsed = false;
         for (const row of rows) {
-            if (!isPlainObject(row)) continue;
-            const name = String(row.name || '').trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 160);
-            const platform = ['steam', 'epic', 'gog'].includes(row.platform) ? row.platform : 'custom';
-            const steamAppId = /^[1-9]\d{0,9}$/.test(String(row.steamAppId || '')) ? String(row.steamAppId) : '';
-            const epicId = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(String(row.epicId || '')) ? String(row.epicId) : '';
-            const gogId = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(String(row.gogId || '')) ? String(row.gogId) : '';
-            if (!name) continue;
-            const duplicate = current.myGames.some(game => steamAppId && game.steamAppId === steamAppId
-                || epicId && game.epicId === epicId
-                || gogId && game.gogId === gogId
-                || !steamAppId && !epicId && !gogId && String(game.name || '').toLocaleLowerCase('en-US') === name.toLocaleLowerCase('en-US'));
-            if (duplicate) continue;
-            const gameId = makeId();
+            const identity = discoveredRowIdentity(row);
+            if (!identity) continue;
+            const { name, platform, steamAppId, epicId, gogId } = identity;
+            if (discoveredRowInLibrary(current.myGames, identity)) continue;
+            const kept = this.matchingRetainedImportedGame(retained, identity, new Set(current.myGames.map(item => String(item && item.id || ''))));
+            if (kept) {
+                delete retained.games[kept.game.id];
+                retainedUsed = true;
+            }
+            const gameId = kept ? kept.game.id : makeId();
             const game = {
-                id: gameId, name, platform, tags: [], isFavorite: false, addedAt: Date.now(),
-                playtime: 0, lastPlayed: null, playtimeSessionIds: [], configSyncEntries: [],
+                ...(kept ? clone(kept.game) : {}),
+                id: gameId, name: kept ? kept.game.name : name, platform,
+                tags: kept && kept.game.tags || [], isFavorite: kept ? !!kept.game.isFavorite : false,
+                addedAt: kept && kept.game.addedAt || Date.now(),
+                playtime: kept && kept.game.playtime || 0, lastPlayed: kept && kept.game.lastPlayed || null,
+                playtimeSessionIds: kept && kept.game.playtimeSessionIds || [], configSyncEntries: kept && kept.game.configSyncEntries || [],
                 source, sourceTitle: name, installedAt: new Date().toISOString()
             };
             if (steamAppId) {
                 game.steamAppId = steamAppId;
                 game.sourceIdentifier = steamAppId;
-                game.steamImageUrl = `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${steamAppId}/header.jpg`;
-                game.steamHeroUrl = `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${steamAppId}/library_hero.jpg`;
+                game.steamImageUrl = kept && kept.game.steamImageUrl || `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${steamAppId}/header.jpg`;
+                game.steamHeroUrl = kept && kept.game.steamHeroUrl || `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${steamAppId}/library_hero.jpg`;
             } else if (epicId) {
                 game.epicId = epicId;
                 game.sourceIdentifier = epicId;
@@ -2061,11 +2188,13 @@ class ProfileStore {
                 executablePath: !metadataOnly && typeof row.executablePath === 'string' && path.isAbsolute(row.executablePath) && fs.existsSync(row.executablePath) && fs.statSync(row.executablePath).isFile()
                     ? path.normalize(row.executablePath)
                     : '',
-                steamAppId: metadataOnly ? '' : steamAppId
+                // Linux Steam games play through Steam itself, so the Steam app ID is their launch setup.
+                steamAppId
             });
         }
         if (!created.length) return { importedCount: 0, state: this.getState(), snapshot: current };
         this.captureActiveSnapshot(current);
+        if (retainedUsed) this.writeRetainedGames(this.state.activeProfileId, this.state.activeLibraryId, retained);
         const execution = [];
         for (const item of created) {
             const adopted = this.capabilityStore.adoptTrustedLocalExecution(this.authorityScope(item.gameId), {

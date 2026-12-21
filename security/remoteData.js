@@ -19,6 +19,7 @@ const MAX_REFERENCES = 600;
 const MAX_ACTIVE_DECODE_WORKERS = 4;
 const FITGIRL_GAME_CATEGORY_ID = '5';
 const MAX_SOURCE_PAGE = 1000;
+const STEAM_STORE_ITEMS_LIMIT = 50;
 
 const STEAM_LANGUAGES = new Set([
     'arabic', 'brazilian', 'bulgarian', 'czech', 'danish', 'dutch', 'english',
@@ -166,7 +167,7 @@ function isOperationUrlAllowed(context, rawUrl) {
 }
 
 function buildOperationContext(payload, getReference) {
-    assertExactKeys(payload, ['operation'], ['query', 'appId', 'language', 'apiKey', 'steamId', 'steamIds', 'source', 'reference', 'page']);
+    assertExactKeys(payload, ['operation'], ['query', 'appId', 'appIds', 'language', 'apiKey', 'steamId', 'steamIds', 'source', 'reference', 'page']);
     const operation = boundedText(payload.operation, 'OPERATION', 40);
     let url;
 
@@ -198,6 +199,20 @@ function buildOperationContext(payload, getReference) {
             url = parseStrictUrl('https://store.steampowered.com/api/appdetails');
             url.searchParams.set('appids', steamAppId(payload.appId));
             url.searchParams.set('l', steamLanguage(payload.language));
+            return createContext(operation, url);
+        }
+        case 'steam.storeItems': {
+            // Store names and artwork paths. Newer games keep their art under hashed folders
+            // (apps/<id>/<hash>/library_hero.jpg), so the plain library_hero.jpg link is missing for them.
+            assertExactKeys(payload, ['operation', 'appIds']);
+            if (!Array.isArray(payload.appIds) || !payload.appIds.length || payload.appIds.length > STEAM_STORE_ITEMS_LIMIT) fail('INVALID_APP_ID');
+            const ids = [...new Set(payload.appIds.map(steamAppId))];
+            url = parseStrictUrl('https://api.steampowered.com/IStoreBrowseService/GetItems/v1/');
+            url.searchParams.set('input_json', JSON.stringify({
+                ids: ids.map(id => ({ appid: Number(id) })),
+                context: { language: 'english', country_code: 'US' },
+                data_request: { include_assets: true }
+            }));
             return createContext(operation, url);
         }
         case 'steam.storeSearch': {

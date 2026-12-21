@@ -1,5 +1,8 @@
 const { app, BrowserWindow, ipcMain: electronIpcMain, dialog, shell, screen, Tray, Menu, session, safeStorage, Notification, net, powerMonitor } = require('electron');
-const { createPlatformSupport, createSupportedIpcRegistrar } = require('./runtime/platformSupport');
+// Native dialogs and menus follow the launcher language (see runtime/mainI18n.js).
+const mainI18n = require('./runtime/mainI18n').createMainTranslator();
+mainI18n.install({ dialog, Menu });
+const { createPlatformSupport, createSupportedIpcRegistrar, unsupportedError } = require('./runtime/platformSupport');
 const nativeContext = require('./runtime/native/context').initializeNativeContext(app);
 const platformSupport = createPlatformSupport({ mode: nativeContext.mode, packaged: app.isPackaged && process.env.SAIL_ALLOW_MULTI_INSTANCE !== '1' });
 // On Linux, Electron waits for the file manager to close before shell.openPath resolves; hand the path to xdg-open and move on.
@@ -46,7 +49,8 @@ const { nativeCommonSaveRoots, windowsCommonSaveRoots, windowsSaveEnvironments, 
 const { registerAccountIpc } = require('./accounts/ipc');
 const { registerAchievementIpc } = require('./achievements/ipc');
 const { findSteamRoot, resolveInstalledSteamApp } = require('./achievements/achievementDiscovery');
-const { discoverSteamLibraries } = require('./runtime/steamDiscovery');
+const { discoverSteamLibraries, steamAppInstallFolder } = require('./runtime/steamDiscovery');
+const { IMPORT_SOURCES, createImportScanRegistry } = require('./runtime/gameImportScans');
 const { createLinuxGameShortcut } = require('./runtime/linuxDesktopShortcut');
 const { exeIcon } = require('./runtime/exeIcon');
 const { registerAutostartIpc } = require('./runtime/linuxAutostart');
@@ -163,7 +167,9 @@ if (args.includes('--sail-ui-probe')) {
 // Chosen before the app is ready; see runtime/passwordStore.js for why a desktop Chromium does not know needs it.
 { const passwordStore = require('./runtime/passwordStore').choosePasswordStore({ desktop: process.env.XDG_CURRENT_DESKTOP, argv: args }); if (passwordStore) app.commandLine.appendSwitch('password-store', passwordStore); }
 const desktopActivation = require('./runtime/desktopActivation').createDesktopActivation({
-    initialArguments: args, getWindow: () => mainWindow
+    initialArguments: args, getWindow: () => mainWindow,
+    // Opening Sail while it is still saving to close (the window is hidden then) cancels the close.
+    onShow: () => exitCoordinator.abandon()
 });
 
 const protocolActivation = require('./runtime/protocolActivation').createProtocolActivation({
@@ -185,6 +191,7 @@ const sailHubGuestContents = new Set();
 let runtimeRecovery = null;
 let activityMonitor = null;
 let nativeProvider = null;
+let steamPlayWatcher = null;
 let protonManager = null;
 let linuxDownloads = null;
 let protonProvider = null;
@@ -204,7 +211,14 @@ let trayAvailable = false;
 let exitWhenClosedSetting = false;
 let devToolsEnabled = false;
 const exitCoordinator = require('./runtime/exitCoordinator').createExitCoordinator({
-    request: id => mainWindow.webContents.send('exit-sync-request', id),
+    // Saving before exit includes uploading the library to the cloud, which can take well over 5 seconds on an
+    // ordinary connection; that cancelled every close. Allow 30 seconds, and hide the window while it saves so closing
+    // feels immediate. If saving fails or runs out of time, cancel() shows the window again with the reason.
+    timeoutMs: 30000,
+    request: id => {
+        mainWindow.webContents.send('exit-sync-request', id);
+        if (process.platform !== 'linux' && typeof mainWindow.hide === 'function') mainWindow.hide();
+    },
     cancel: (id, message) => {
         isQuitting = false;
         exitSynced = false;
@@ -223,8 +237,27 @@ const exitCoordinator = require('./runtime/exitCoordinator').createExitCoordinat
         app.quit();
     }
 });
+// The Steam app a Proton launch belongs to: the game's Steam app ID and that app's install folder. The Proton manager
+// uses the ID only when the approved executable is inside the folder.
+async function protonSteamApp(game) {
+    const appId = String(game?.steamAppId || '');
+    if (!/^[1-9]\d{0,9}$/.test(appId)) return null;
+    try {
+        const folder = await steamAppInstallFolder(appId);
+        return folder ? { appId, folder } : null;
+    } catch (_) { return null; }
+}
+
 function resolveLocallyInstalledSteamAppId(appId) {
     return resolveInstalledSteamApp(appId);
+}
+
+// Linux Steam games can live in any Steam library folder, not only the main one.
+async function steamAppInstalledHere(appId) {
+    if (process.platform === 'linux') {
+        try { return !!await steamAppInstallFolder(appId); } catch (_) { return false; }
+    }
+    return isLocallyInstalledSteamAppId(appId);
 }
 
 function isLocallyInstalledSteamAppId(appId) {
@@ -239,6 +272,7 @@ const supportedIpcMain = createSupportedIpcRegistrar(electronIpcMain, authorizeI
 const ipcMain = createAuthorizedIpcRegistrar(supportedIpcMain, authorizeIpcEvent);
 ipcMain.handle('platform-get-support', () => ({ ...platformSupport, trayAvailable }));
 ipcMain.on('set-exit-behavior', (e, val) => exitWhenClosedSetting = val);
+ipcMain.on('set-ui-language', (e, language) => mainI18n.setLanguage(typeof language === 'string' ? language : 'english'));
 ipcMain.on('set-devtools-setting', (e, val) => devToolsEnabled = val);
 
 function getRunningProcessSnapshot() {
@@ -262,8 +296,19 @@ function getRunningProcessSnapshot() {
     });
 }
 
+function runtimeStateSnapshot() {
+    const snapshot = nativeProvider ? nativeProvider.snapshot() : runtimeRecovery ? runtimeRecovery.snapshot() : { activeSessions: {}, completedSessions: [], postExitJobs: [] };
+    return { ...snapshot, steamPlay: steamPlayWatcher ? steamPlayWatcher.state() : [] };
+}
+
+function sendRuntimeState() {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('native-runtime-state', runtimeStateSnapshot());
+    refreshDiscordPresence().catch(() => {});
+}
+
 function sendRuntimeSessionEnded(event) {
     if (!event) return;
+    setImmediate(() => refreshDiscordPresence().catch(() => {}));
     for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.webContents.send('runtime-session-ended', event);
     }
@@ -537,18 +582,86 @@ let rpc = null;
 let rpcEnabled = true;
 let rpcRetryInterval = null;
 
-function setActivity(gameName) {
+const discordGamePresence = require('./runtime/discordGamePresence');
+const discordGameClient = discordGamePresence.createGameClientPresence({ createClient: () => new DiscordRPC.Client({ transport: 'ipc' }),
+    log: message => console.log(message), onLost: () => discordGameLost() });
+let discordGameLookup = null;
+let discordGameDrops = { key: '', count: 0 };
+let discordGameRetry = null;
+
+// Discord can close the game's connection (for example while its own game list changes). Show it again shortly; a
+// game Discord keeps closing stays on Sail's own activity until the game is started again.
+function discordGameLost() {
+    if (discordGameDrops.key !== discordPresenceKey) discordGameDrops = { key: discordPresenceKey, count: 0 };
+    discordGameDrops.count++;
+    if (discordGameRetry) clearTimeout(discordGameRetry);
+    discordGameRetry = setTimeout(() => { discordGameRetry = null; refreshDiscordPresence(true).catch(() => {}); }, discordGameDrops.count === 1 ? 2000 : 15000);
+    discordGameRetry.unref?.();
+}
+let windowsPlayingGame = null;
+let discordPresenceKey = null;
+let discordPresenceRun = 0;
+
+// The game being played right now. On Linux this comes from the play sessions Sail tracks itself (Sail's Proton
+// and native games once the game is confirmed, Steam games while Steam runs them); on Windows from the renderer.
+function discordPlayingGame() {
+    if (process.platform !== 'linux') return windowsPlayingGame;
+    let sessions = [];
+    try { sessions = Object.values(runtimeStateSnapshot().activeSessions || {}); } catch (_) { return null; }
+    for (const session of sessions.sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0))) {
+        if (session.provider === 'linux-native') {
+            const runtime = session.native && session.native.runtime;
+            if (runtime && runtime.activity !== 'game') continue;
+            if (runtime && ['proton-umu', 'wine'].includes(runtime.backend) && !session.native.gameConfirmed) continue;
+            if (!['running', 'root-exited-descendants-running'].includes(session.native && session.native.phase)) continue;
+        } else if (!String(session.exeName || '').startsWith('steam-app-')) continue;
+        let game = null;
+        try { game = gateAProfileStore().activeGameMetadata(session.gameId); } catch (_) { /* another library */ }
+        if (game && `${game.profileId}:${game.libraryId}` !== session.libraryKey) game = null;
+        return { gameId: String(session.gameId), name: game && game.name || session.gameName, steamAppId: game && game.steamAppId || '',
+            startedAt: session.startedAt };
+    }
+    return null;
+}
+
+async function refreshDiscordPresence(force = false) {
+    const playing = rpcEnabled ? discordPlayingGame() : null;
+    const key = playing ? `${playing.gameId}|${playing.name}|${playing.startedAt}` : '';
+    if (!force && key === discordPresenceKey) return;
+    discordPresenceKey = key;
+    const run = ++discordPresenceRun;
+    if (!playing) { await discordGameClient.close(); if (run === discordPresenceRun) setActivity(null); return; }
+    let match = null;
+    try {
+        discordGameLookup = discordGameLookup || discordGamePresence.createDetectableLookup({ cacheFile: path.join(app.getPath('userData'), 'runtime', 'discord-games.json') });
+        match = await discordGameLookup.find(playing);
+    } catch (_) { /* fall back to Sail's own activity */ }
+    if (run !== discordPresenceRun) return;
+    // Shown as the game itself, like Discord's own detection; Sail's activity steps aside so only the game shows.
+    const dropped = discordGameDrops.key === key && discordGameDrops.count >= 3;
+    if (match && !dropped && await discordGameClient.show(match.id, playing)) {
+        if (run !== discordPresenceRun) return;
+        if (rpc) rpc.clearActivity().catch(() => {});
+        return;
+    }
+    if (run !== discordPresenceRun) return;
+    await discordGameClient.close();
+    setActivity(playing);
+}
+
+function setActivity(playing) {
     if (!rpc || !rpcEnabled) {
         console.log(`RPC skip: rpc=${!!rpc}, enabled=${rpcEnabled}`);
         return;
     }
     try {
-        const activity = gameName ? {
-            details: 'Playing',
-            state: gameName,
-            buttons: [{ label: 'Sail Launcher', url: SAIL_WEBSITE_URL }],
-            instance: false,
-        } : {
+        if (playing) {
+            const activity = discordGamePresence.sailGameActivity(playing, SAIL_WEBSITE_URL);
+            console.log('Updating Discord Activity:', activity.details);
+            rpc.request('SET_ACTIVITY', { pid: process.pid, activity }).catch(err => console.error('RPC setActivity Error:', err));
+            return;
+        }
+        const activity = {
             details: 'Browsing Library',
             state: 'Looking for something to play',
             buttons: [{ label: 'Sail Launcher', url: SAIL_WEBSITE_URL }],
@@ -619,7 +732,7 @@ function connectRPC() {
         console.log("Discord RPC Connected Successfully! (ready event)");
         rpc = tempRpc;
         if (rpcRetryInterval) { clearInterval(rpcRetryInterval); rpcRetryInterval = null; }
-        setActivity(null);
+        refreshDiscordPresence(true).catch(() => {});
     });
 
     tempRpc.on('error', (err) => {
@@ -652,6 +765,8 @@ ipcMain.on('set-rpc-setting', (e, disableRpc) => {
         connectRPC();
     } else if (!rpcEnabled) {
         if (rpcRetryInterval) { clearInterval(rpcRetryInterval); rpcRetryInterval = null; }
+        discordPresenceKey = null; discordPresenceRun++;
+        discordGameClient.close().catch(() => {});
         if (rpc) {
             rpc.clearActivity().catch(console.error);
             rpc.destroy().catch(console.error);
@@ -660,7 +775,18 @@ ipcMain.on('set-rpc-setting', (e, disableRpc) => {
     }
 });
 
-ipcMain.on('update-rpc', (e, gameName) => { if (rpcEnabled) setActivity(gameName); });
+ipcMain.on('update-rpc', (e, gameName) => {
+    // Linux follows Sail's own play sessions; the renderer's message only matters on Windows.
+    if (process.platform !== 'linux') {
+        let game = null;
+        if (typeof gameName === 'string' && gameName) {
+            try { game = gateAProfileStore().loadActiveSnapshot().myGames.find(item => item.name === gameName) || null; } catch (_) { /* name only */ }
+        }
+        windowsPlayingGame = typeof gameName === 'string' && gameName
+            ? { gameId: game ? String(game.id) : gameName, name: gameName, steamAppId: game && game.steamAppId || '', startedAt: Date.now() } : null;
+    }
+    refreshDiscordPresence().catch(() => {});
+});
 
 // --- LAUNCH STATUS ---
 registerLaunchStatusIpc(ipcMain, {
@@ -1445,7 +1571,7 @@ ipcMain.on('show-game-context', (e, index) => {
 
 ipcMain.handle('runtime-recovery-state', async () => {
     await monitorRuntimeSessions();
-    return nativeProvider ? nativeProvider.snapshot() : runtimeRecovery ? runtimeRecovery.snapshot() : { activeSessions: {}, completedSessions: [], postExitJobs: [] };
+    return runtimeStateSnapshot();
 });
 ipcMain.handle('runtime-session-start', (_event, payload) => runtimeRecovery ? runtimeRecovery.startSession(payload) : null);
 ipcMain.handle('runtime-session-observed', (_event, payload) => runtimeRecovery ? runtimeRecovery.touchSession(payload) : null);
@@ -2759,6 +2885,16 @@ ipcMain.handle('cleanup-update-folder', async () => {
     try { fs.rmSync(UPDATER_DIR, { recursive: true, force: true }); return true; } catch (_) { return false; }
 });
 
+ipcMain.handle('steam-play-stop', (_event, payload) => {
+    const input = exactGateAPayload(payload, ['gameId', 'capabilityId', 'expectedRevision'], 'Stop Steam game');
+    if (!steamPlayWatcher) throw new Error('Steam play tracking is unavailable.');
+    const store = gateAProfileStore(), game = store.activeGameMetadata(input.gameId);
+    const resolved = store.resolveExecutionCapability({ capabilityId: input.capabilityId, expectedRevision: input.expectedRevision,
+        gameId: input.gameId, operation: 'terminate' });
+    if (!resolved.details.steamAppId || resolved.details.executablePath) throw new Error('This game is not played through Steam.');
+    return { ...steamPlayWatcher.stop(`${game.profileId}:${game.libraryId}`, String(game.id)), capability: resolved.replacement };
+});
+
 ipcMain.handle('kill-game-process', (e, payload) => {
     const input = exactGateAPayload(payload, ['gameId', 'capabilityId', 'expectedRevision', ...(process.platform === 'linux' ? ['sessionId'] : [])], 'Stop game process');
     if (process.platform === 'linux') {
@@ -3015,10 +3151,22 @@ ipcMain.handle('launch-game', async (e, payload) => {
     if (process.platform === 'linux') {
         if (!nativeProvider) throw new Error('Native execution is unavailable.');
         if (input.needsSaveSync || input.needsGameConfigSync) throw new Error('Native cloud/save integrations are unavailable in this milestone.');
+        if (resolved.details.steamAppId && !resolved.details.executablePath) {
+            // Played through Steam: Steam's own Proton, prefix, saves, shader cache and video codecs.
+            const details = phaseAuthority.resolve('launch');
+            const appId = String(details.steamAppId || '');
+            if (!/^[1-9]\d{0,9}$/.test(appId) || details.executablePath || !await steamAppInstalledHere(appId)) throw new Error('This Steam game is not installed in a Steam library on this PC.');
+            if (!steamPlayWatcher) throw new Error('Steam play tracking is unavailable.');
+            await shell.openExternal(`steam://rungameid/${appId}`);
+            const steam = steamPlayWatcher.watch({ gameId: String(gameMetadata.id), gameName: gameMetadata.name,
+                libraryKey: `${gameMetadata.profileId}:${gameMetadata.libraryId}`, appId });
+            return { success: true, steam, capability: resolved.replacement };
+        }
         if (require('./runtime/proton/wine').windowsBackend(resolved.details.linuxRuntime?.backend)) {
             if (!protonProvider) throw new Error('Proton execution is unavailable.');
+            const steamApp = await protonSteamApp(gameMetadata);
             const result = await protonProvider.launch({ scope: { profileId: gameMetadata.profileId, libraryId: gameMetadata.libraryId, gameId: gameMetadata.id },
-                gameName: gameMetadata.name, resolve: () => {
+                gameName: gameMetadata.name, steamApp, resolve: () => {
                     const details = phaseAuthority.resolve('launch');
                     if (protonFirstLaunchPlan(gameMetadata, details)?.reviewRequired) throw Error('Review first-launch setup before playing this game.');
                     return details;
@@ -7186,18 +7334,14 @@ else {
     app.on('activate', () => desktopActivation.focus());
     protocolActivation.receiveArguments(process.argv);
 
-    ipcMain.handle('import-steam-games', async () => {
-        if (process.platform === 'linux') {
-            const discovery = await discoverSteamLibraries();
-            const result = gateAProfileStore().registerDiscoveredGames(discovery.games, 'steam-import-linux');
-            return { ...result, scannedCount: discovery.games.length, issues: discovery.issues, issueCount: discovery.issueCount,
-                dataRootsFound: discovery.dataRootsFound, launchReady: false };
-        }
-        return new Promise((resolve, reject) => {
+    // Each launcher's installed games, read without adding anything. Rows keep their install paths here
+    // in the main process; tag is the source the library records for them.
+    function readWindowsSteamRows() {
+        return new Promise(resolve => {
             exec('reg query "HKCU\\Software\\Valve\\Steam" /v SteamPath', (err, stdout) => {
-                if (err) return resolve(gateAProfileStore().registerDiscoveredGames([], 'steam-import'));
+                if (err) return resolve([]);
                 const match = stdout.match(/SteamPath\s+REG_SZ\s+(.*)/);
-                if (!match) return resolve(gateAProfileStore().registerDiscoveredGames([], 'steam-import'));
+                if (!match) return resolve([]);
                 const steamPath = match[1].trim().replace(/\//g, '\\');
                 const libraryFoldersPath = path.join(steamPath, 'steamapps', 'libraryfolders.vdf');
 
@@ -7240,48 +7384,45 @@ else {
                         } catch (e) { }
                     });
                 });
-                try { resolve(gateAProfileStore().registerDiscoveredGames(games, 'steam-import')); }
-                catch (error) { reject(error); }
+                resolve(games);
             });
         });
-    });
+    }
 
-    ipcMain.handle('import-epic-games', async () => {
-        return new Promise((resolve) => {
-            const manifestDir = path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests');
-            if (!fs.existsSync(manifestDir)) return resolve(gateAProfileStore().registerDiscoveredGames([], 'epic-import'));
-            
-            let games = [];
-            const files = fs.readdirSync(manifestDir).filter(f => f.endsWith('.item'));
-            files.forEach(f => {
-                try {
-                    const data = JSON.parse(fs.readFileSync(path.join(manifestDir, f), 'utf8'));
-                    if (data.bIsApplication && data.InstallLocation && data.AppName && data.DisplayName) {
-                        const exeName = data.LaunchExecutable || "";
-                        const fullExePath = exeName ? path.join(data.InstallLocation, exeName) : findBestExe(data.InstallLocation, data.DisplayName);
-                        
-                        games.push({
-                            name: data.DisplayName,
-                            executablePath: fullExePath || '',
-                            epicId: data.AppName,
-                            platform: 'epic'
-                        });
-                    }
-                } catch(e) {}
-            });
-            resolve(gateAProfileStore().registerDiscoveredGames(games, 'epic-import'));
+    function readEpicRows() {
+        const manifestDir = path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests');
+        if (!fs.existsSync(manifestDir)) return [];
+
+        let games = [];
+        const files = fs.readdirSync(manifestDir).filter(f => f.endsWith('.item'));
+        files.forEach(f => {
+            try {
+                const data = JSON.parse(fs.readFileSync(path.join(manifestDir, f), 'utf8'));
+                if (data.bIsApplication && data.InstallLocation && data.AppName && data.DisplayName) {
+                    const exeName = data.LaunchExecutable || "";
+                    const fullExePath = exeName ? path.join(data.InstallLocation, exeName) : findBestExe(data.InstallLocation, data.DisplayName);
+
+                    games.push({
+                        name: data.DisplayName,
+                        executablePath: fullExePath || '',
+                        epicId: data.AppName,
+                        platform: 'epic'
+                    });
+                }
+            } catch(e) {}
         });
-    });
+        return games;
+    }
 
-    ipcMain.handle('import-gog-games', async () => {
-        return new Promise((resolve, reject) => {
+    function readGogRows() {
+        return new Promise(resolve => {
             exec('reg query "HKLM\\SOFTWARE\\WOW6432Node\\GOG.com\\Games" /s', (err, stdout) => {
-                if (err) return resolve(gateAProfileStore().registerDiscoveredGames([], 'gog-import'));
-                
+                if (err) return resolve([]);
+
                 let games = [];
                 const lines = stdout.split('\n');
                 let currentGame = {};
-                
+
                 lines.forEach(line => {
                     const l = line.trim();
                     if (l.startsWith('HKEY_')) {
@@ -7298,18 +7439,81 @@ else {
                         if (match) currentGame.path = match[1].trim().replace(/\//g, '\\');
                     }
                 });
-                
+
                 if (currentGame.name && currentGame.exePath) {
                     if (currentGame.path && !path.isAbsolute(currentGame.exePath)) {
                         currentGame.exePath = path.join(currentGame.path, currentGame.exePath);
                     }
                     games.push({ name: currentGame.name, executablePath: currentGame.exePath, platform: 'gog' });
                 }
-
-                try { resolve(gateAProfileStore().registerDiscoveredGames(games, 'gog-import')); }
-                catch (error) { reject(error); }
+                resolve(games);
             });
         });
+    }
+
+    async function discoverImportRows(source) {
+        if (source === 'steam' && process.platform === 'linux') {
+            const discovery = await discoverSteamLibraries();
+            return { rows: discovery.games, tag: 'steam-import-linux', meta: { scannedCount: discovery.games.length, issues: discovery.issues,
+                issueCount: discovery.issueCount, dataRootsFound: discovery.dataRootsFound, launchReady: false } };
+        }
+        if (process.platform === 'linux') throw unsupportedError(`import-${source}-games`, `${source === 'epic' ? 'Epic Games' : 'GOG'} import is not available on Linux yet.`);
+        if (source === 'steam') return { rows: await readWindowsSteamRows(), tag: 'steam-import', meta: {} };
+        if (source === 'epic') return { rows: readEpicRows(), tag: 'epic-import', meta: {} };
+        if (source === 'gog') return { rows: await readGogRows(), tag: 'gog-import', meta: {} };
+        throw new Error('Unknown import source.');
+    }
+
+    async function importEveryDiscoveredGame(source) {
+        const found = await discoverImportRows(source);
+        return { ...gateAProfileStore().registerDiscoveredGames(found.rows, found.tag), ...found.meta };
+    }
+
+    ipcMain.handle('import-steam-games', () => importEveryDiscoveredGame('steam'));
+    ipcMain.handle('import-epic-games', () => importEveryDiscoveredGame('epic'));
+    ipcMain.handle('import-gog-games', () => importEveryDiscoveredGame('gog'));
+
+    // "Choose games": scan, let the page show what was found, then add only the picked games.
+    const importScans = createImportScanRegistry();
+    ipcMain.handle('import-scan-games', async (event, payload) => {
+        const input = exactGateAPayload(payload, ['source'], 'Game import scan');
+        if (!IMPORT_SOURCES.includes(input.source)) throw new Error('Unknown import source.');
+        const found = await discoverImportRows(input.source);
+        const preview = gateAProfileStore().previewDiscoveredGames(found.rows);
+        const games = [];
+        preview.forEach((row, index) => { if (row) games.push({ key: String(index), name: row.name, steamAppId: row.steamAppId, inLibrary: row.inLibrary }); });
+        const scanId = importScans.create(event.sender.id, { source: input.source, tag: found.tag, rows: found.rows, meta: found.meta });
+        return { scanId, source: input.source, games, ...found.meta };
+    });
+    ipcMain.handle('import-selected-games', async (event, payload) => {
+        const input = exactGateAPayload(payload, ['scanId', 'keys'], 'Game import selection');
+        const picked = importScans.take(event.sender.id, input.scanId, input.keys);
+        return { ...gateAProfileStore().registerDiscoveredGames(picked.rows, picked.tag), ...picked.meta, source: picked.source, pickedCount: picked.rows.length };
+    });
+
+    // Steam play data: read the play time and last-played dates Steam keeps for the Steam games in this
+    // library, let the page pick games, then bring the picked ones in.
+    const steamPlayScans = createImportScanRegistry();
+    function windowsSteamRoot() {
+        return new Promise(resolve => exec('reg query "HKCU\\Software\\Valve\\Steam" /v SteamPath', (err, stdout) => {
+            const match = !err && String(stdout).match(/SteamPath\s+REG_SZ\s+(.*)/);
+            resolve(match ? match[1].trim().replace(/\//g, '\\') : path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Steam'));
+        }));
+    }
+    ipcMain.handle('steam-play-data-scan', async event => {
+        const { readSteamPlayData } = require('./runtime/steamPlayData');
+        const found = await readSteamPlayData(process.platform === 'win32' ? { roots: [await windowsSteamRoot()] } : {});
+        const rows = gateAProfileStore().steamPlayDataRows(found.games);
+        const scanId = steamPlayScans.create(event.sender.id, { source: 'steam', tag: 'steam-play-data', rows });
+        return { scanId, accounts: found.accounts, rootsFound: found.rootsFound,
+            games: rows.map((row, index) => ({ key: String(index), name: row.name, steamAppId: row.steamAppId, steamPlaytime: row.steamPlaytime,
+                steamLastPlayed: row.steamLastPlayed, sailPlaytime: row.sailPlaytime, sailLastPlayed: row.sailLastPlayed, steamCounted: row.steamCounted })) };
+    });
+    ipcMain.handle('steam-play-data-import', (event, payload) => {
+        const input = exactGateAPayload(payload, ['scanId', 'keys', 'mode'], 'Steam play data import');
+        if (input.mode !== 'add' && input.mode !== 'replace') throw new Error('Unknown Steam play data mode.');
+        const picked = steamPlayScans.take(event.sender.id, input.scanId, input.keys);
+        return gateAProfileStore().applySteamPlayData(picked.rows, { mode: input.mode });
     });
 
     // Handle protocol URL on first launch (Windows)
@@ -7345,6 +7549,13 @@ else {
         try { applyAdBlock(session.defaultSession); } catch (e) {}
         try { applyAdBlock(session.fromPartition(SOURCES_PARTITION)); } catch (e) {}
         runtimeRecovery = new RecoveryJournal(path.join(app.getPath('userData'), 'runtime', 'recovery.json'));
+        if (process.platform === 'linux') {
+            steamPlayWatcher = require('./runtime/steamPlaySessions').createSteamPlayWatcher({ journal: runtimeRecovery,
+                onEnded: event => { sendRuntimeSessionEnded(event); evaluateDeferredQuit(); }, onChanged: sendRuntimeState });
+            steamPlayWatcher.resume();
+            // A Proton game is confirmed a few seconds after it starts; check again so Discord catches up.
+            setInterval(() => refreshDiscordPresence().catch(() => {}), 10000).unref();
+        }
         activityMonitor = new ActivityMonitor({ filePath: path.join(app.getPath('userData'), 'runtime', 'activity-idle.json'),
             systemIdleSeconds: () => powerMonitor.getSystemIdleTime(), controllers: createControllerActivity() });
         setInterval(() => {
@@ -7393,7 +7604,7 @@ else {
             safeStorage: process.platform === 'linux' ? require('./runtime/protectedStorage').protectStorage(safeStorage) : safeStorage,
             authorizeIpcEvent,
             dialog,
-            validateSteamAppId: isLocallyInstalledSteamAppId,
+            validateSteamAppId: steamAppInstalledHere,
             onSessionChanged: notifySailHubGuestAuthChange
         });
         // Sail Cloud ended this PC's sign-in while Sail was open: tell the window so it can say why.
@@ -7428,7 +7639,8 @@ else {
                     sendRuntimeSessionEnded(event);
                 },
                 onChanged: state => {
-                    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('native-runtime-state', state);
+                    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('native-runtime-state', { ...state, steamPlay: steamPlayWatcher ? steamPlayWatcher.state() : [] });
+                    refreshDiscordPresence().catch(() => {});
                 }
             });
             protonProvider = new (require('./runtime/proton/provider').ProtonProvider)({ manager: protonManager, nativeProvider });
@@ -7460,12 +7672,14 @@ else {
             if (platformSupport.isolated && process.env.SAIL_DEV_WITHOUT_TRAY === '1') throw new Error('Tray disabled for the isolated failure check.');
             tray = new Tray(path.join(__dirname, process.platform === 'linux' ? 'icon.png' : 'icon.ico'));
             trayAvailable = true;
-            const contextMenu = Menu.buildFromTemplate([
+            const buildTrayMenu = () => Menu.buildFromTemplate([
                 { label: 'Open Sail Launcher', click: () => desktopActivation.focus() },
                 { label: 'Quit', click: () => requestApplicationQuit() }
             ]);
             tray.setToolTip('Sail Launcher');
-            tray.setContextMenu(contextMenu);
+            tray.setContextMenu(buildTrayMenu());
+            // The menu is built before the page reports its language; rebuild it when that changes.
+            mainI18n.onChange(() => { if (tray && !tray.isDestroyed()) tray.setContextMenu(buildTrayMenu()); });
             const showLauncher = () => desktopActivation.focus();
             tray.on('double-click', showLauncher);
             tray.on('click', showLauncher);

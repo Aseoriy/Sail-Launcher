@@ -11,8 +11,9 @@ const MAX_MANIFESTS = 5000;
 const MAX_ISSUES = 32;
 const APP_ID = /^[1-9]\d{0,9}$/;
 
-function parseKeyValues(text) {
-    if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_LIBRARY_BYTES) throw new Error('Steam metadata is too large.');
+// limits: Steam's per-user localconfig.vdf is far bigger than library files and holds long tokens.
+function parseKeyValues(text, { maxBytes = MAX_LIBRARY_BYTES, maxToken = 4096, maxTokens = 50000, strictText = true } = {}) {
+    if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('Steam metadata is too large.');
     let offset = 0;
     let tokens = 0;
     function next() {
@@ -26,7 +27,7 @@ function parseKeyValues(text) {
             break;
         }
         if (offset === text.length) return null;
-        if (++tokens > 50000) throw new Error('Too many Steam metadata tokens.');
+        if (++tokens > maxTokens) throw new Error('Too many Steam metadata tokens.');
         const first = text[offset++];
         if (first === '{' || first === '}') return { kind: first };
         let value = '';
@@ -40,7 +41,7 @@ function parseKeyValues(text) {
                 } else {
                     value += character;
                 }
-                if (value.length > 4096) throw new Error('Steam metadata token is too long.');
+                if (value.length > maxToken) throw new Error('Steam metadata token is too long.');
             }
             if (!closed) throw new Error('Unterminated Steam metadata string.');
         } else {
@@ -48,10 +49,10 @@ function parseKeyValues(text) {
             while (offset < text.length && !/[\s{}]/.test(text[offset])) {
                 if (text[offset] === '"') throw new Error('Invalid Steam metadata token.');
                 value += text[offset++];
-                if (value.length > 4096) throw new Error('Steam metadata token is too long.');
+                if (value.length > maxToken) throw new Error('Steam metadata token is too long.');
             }
         }
-        if (/[\u0000-\u001f\u007f]/.test(value)) throw new Error('Invalid Steam metadata token.');
+        if (strictText && /[\u0000-\u001f\u007f]/.test(value)) throw new Error('Invalid Steam metadata token.');
         return { kind: 'text', value };
     }
     let lookahead = next();
@@ -144,6 +145,13 @@ async function discoverSteamInstallations({ home = os.homedir(), roots } = {}) {
     return { libraries: [...libraries], dataRootsFound: dataRoots.size, issues, issueCount };
 }
 
+// Steam installs its compatibility tools like games (Proton 10.0, Proton Experimental, Steam Linux Runtime 3.0 (sniper)...).
+// They are not games, so imports skip them.
+const STEAM_TOOL_NAMES = /^(?:Proton (?:\d[\d.]*|Experimental|Hotfix|Next|EasyAntiCheat Runtime|BattlEye Runtime)\b|Steam Linux Runtime\b|Steamworks Common Redistributables$)/i;
+function isSteamTool(name) {
+    return STEAM_TOOL_NAMES.test(String(name || '').trim());
+}
+
 async function discoverSteamLibraries(options = {}) {
     const discovery = await discoverSteamInstallations(options);
     const { libraries, issues, dataRootsFound } = discovery;
@@ -180,9 +188,9 @@ async function discoverSteamLibraries(options = {}) {
                     if (!commonStat.isDirectory()) throw new Error('Steam app directory is linked or unavailable.');
                     const installed = await fs.promises.lstat(path.join(common, installDir));
                     if (!installed.isDirectory()) throw new Error('Steam app files are unavailable.');
-                    if (seen.has(appId) || appId === '228980') continue;
+                    if (seen.has(appId) || appId === '228980' || isSteamTool(name)) continue;
                     seen.add(appId);
-                    games.push({ name: name.trim().slice(0, 160), steamAppId: appId, platform: 'steam' });
+                    games.push({ name: name.trim().slice(0, 160), steamAppId: appId, platform: 'steam', installFolder: path.join(common, installDir) });
                 } catch (error) { issue('A Steam app manifest is malformed or its install directory is unavailable.'); }
             }
         } catch (error) { issue('A Steam library scan was interrupted.'); }
@@ -191,4 +199,12 @@ async function discoverSteamLibraries(options = {}) {
     return { games, issues, issueCount, dataRootsFound };
 }
 
-module.exports = { parseKeyValues, discoverSteamLibraries, discoverSteamInstallations };
+// Where Steam installed this app on this PC, or '' when it is not installed here.
+async function steamAppInstallFolder(appId, options) {
+    if (!APP_ID.test(String(appId || ''))) return '';
+    const { games } = await discoverSteamLibraries(options);
+    const game = games.find(item => item.steamAppId === String(appId));
+    return game ? game.installFolder : '';
+}
+
+module.exports = { parseKeyValues, discoverSteamLibraries, discoverSteamInstallations, isSteamTool, steamAppInstallFolder };

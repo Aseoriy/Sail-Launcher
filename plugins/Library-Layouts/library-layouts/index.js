@@ -1119,9 +1119,14 @@ module.exports = function (SailAPI, context) {
     }
 
     // Swaps the home grid's wide Steam banners for tall covers. A tall image is only used once it has loaded, so a game
-    // Steam has no tall art for keeps its wide one, and a cover you picked yourself is never replaced. Puts them back afterwards.
+    // Steam has no tall art for keeps its wide one. A wide cover you picked yourself is only replaced by a tall cover you
+    // also picked (Sail 6.1.1+, Manage Game -> Tall cover), never by Steam's. Puts them back afterwards.
     function coverSwapper() {
         const isSteamArt = url => /^https:\/\/[^/]*steamstatic\.com\//.test(url);
+        const tallFor = (game, current) => {
+            const tall = SailAPI.getCover(game.id, 'portrait');
+            return tall && (isSteamArt(current) || !isSteamArt(tall)) ? tall : '';
+        };
         const known = new Map();
         function apply() {
             const games = SailAPI.getGames();
@@ -1129,7 +1134,7 @@ module.exports = function (SailAPI, context) {
                 const image = card.querySelector('img.card-banner');
                 const game = games[Number(card.dataset.masterIndex)];
                 if (!image || !game || image.dataset.slState) continue;
-                const url = isSteamArt(image.getAttribute('src') || '') ? SailAPI.getCover(game.id, 'portrait') : '';
+                const url = tallFor(game, image.getAttribute('src') || '');
                 if (!url) { image.dataset.slState = 'kept'; continue; }
                 if (known.get(url) === true) { image.dataset.slOriginal = image.getAttribute('src') || ''; image.dataset.slState = 'tall'; image.src = url; continue; }
                 if (known.get(url) === false) { image.dataset.slState = 'wide'; continue; }

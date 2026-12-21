@@ -28,4 +28,14 @@ function sessionStatus(session, pending = false) {
     return { label, detail: state.gameTrackingError ? `Gameplay tracking failed (code ${state.gameTrackingError}). Playtime is frozen.` : state.error || detail };
 }
 
-module.exports = { sessionStatus };
+// A game Sail started through Steam: Sail only watches for it, Steam runs it.
+function steamStatus(item, now = Date.now()) {
+    if (!item) return { label: '', detail: '' };
+    if (item.phase !== 'running') return { label: 'Starting in Steam…',
+        detail: 'Steam may update the game or prepare its shaders first. Playtime starts when the game opens.' };
+    const seconds = Math.max(0, Math.floor((now - (Number(item.startedAt) || now)) / 1000));
+    return { label: `Running in Steam · ${seconds < 60 ? seconds + 's' : Math.floor(seconds / 60) + 'm'}`,
+        detail: 'Steam runs this game with its own Proton, saves and shader cache. Playtime counts while it is open.' };
+}
+
+module.exports = { sessionStatus, steamStatus };

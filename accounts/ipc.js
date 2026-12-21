@@ -30,13 +30,22 @@ async function chooseFile(dialog, options) {
     return result.canceled ? null : result.filePaths[0];
 }
 
-// A suggested starting folder for a picker. It is only where the picker opens; the person still chooses.
+// A suggested starting folder or file for a picker. It is only where the picker opens; the person still chooses.
 function pickerStart(value) {
     if (value === undefined || value === '') return {};
     if (typeof value !== 'string' || value.length > 4096 || !path.isAbsolute(value) || /[\u0000-\u001f]/.test(value)) {
-        throw new TypeError('The suggested folder must be an absolute local path.');
+        throw new TypeError('The suggested place must be an absolute local path.');
     }
     return { defaultPath: path.normalize(value) };
+}
+
+// A Steam game's executable picker opens in the game's Steam install folder instead of wherever the last
+// picker was. Only where it opens; the person still picks the file.
+async function steamGamePickerStart(steamAppId) {
+    try {
+        const folder = await require('../runtime/steamDiscovery').steamAppInstallFolder(steamAppId);
+        return folder ? { defaultPath: folder } : {};
+    } catch (_) { return {}; }
 }
 
 async function chooseDirectory(dialog, options) {
@@ -564,8 +573,10 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         return operation;
     }));
     ipcMain.handle('profiles-remove-game', profileGuarded('profiles-remove-game', (_event, payload) => {
-        const input = exactPayload(payload, ['gameId'], 'Remove game from library');
-        return withProtectedSettings(profileStore.removeGameFromActiveLibrary(input.gameId));
+        const input = exactPayload(payload, ['gameId', 'keepSailData'], 'Remove game from library');
+        if (input.keepSailData !== undefined && typeof input.keepSailData !== 'boolean') throw new TypeError('Remove game from library.keepSailData must be true or false.');
+        // Unless asked to wipe it, a removed game keeps its playtime, achievements and settings so adding it again brings them back.
+        return withProtectedSettings(profileStore.removeGameFromActiveLibrary(input.gameId, { keepSailData: input.keepSailData !== false }));
     }));
     ipcMain.handle('profiles-clear-protected-settings', profileGuarded('profiles-clear-protected-settings', () => clearProtectedSettings()));
     ipcMain.handle('profiles-export-control-plane', profileGuarded('profiles-export-control-plane', () => profileStore.exportControlPlane()));
@@ -693,13 +704,15 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         return profileStore.downloadedGameUninstallStatus(input.gameId);
     }));
     ipcMain.handle('authority-select-executable', guarded('authority-select-executable', async (event, payload) => {
-        const input = exactPayload(payload || {}, ['purpose', 'gameId'], 'Executable selection');
+        // defaultPath: where the picker opens (a plugin installing a game can suggest its program); the person still picks it.
+        const input = exactPayload(payload || {}, ['purpose', 'gameId', 'defaultPath'], 'Executable selection');
         const purpose = input.purpose === undefined ? 'base' : input.purpose;
         if (!['base', 'tracking'].includes(purpose)) throw executionSelectionError('The executable selection purpose is invalid.');
         const scope = input.gameId ? profileStore.authorityScope(input.gameId) : profileStore.activeScope();
         if (nativeSetup && purpose !== 'base') throw executionSelectionError('Native process-name tracking is unavailable; the supervisor owns the selected game session.');
         let selectedPath = await chooseFile(dialog, {
             title: purpose === 'tracking' ? 'Choose a process tracking executable' : 'Choose this game’s local executable',
+            ...pickerStart(input.defaultPath),
             ...(nativeSetup ? {} : { filters: [{ name: purpose === 'tracking' ? 'Executables' : 'Executables and shortcuts', extensions: purpose === 'tracking' ? ['exe'] : ['exe', 'lnk', 'bat', 'cmd'] }] })
         });
         if (!selectedPath) return { canceled: true };
@@ -959,6 +972,11 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         if (!nativeSetup) throw new Error('Native setup is unavailable on this platform.');
         const input = exactPayload(payload, ['gameId'], 'Native setup');
         const saved = profileStore.localExecutionSetup(input.gameId);
+        // Played through Steam: no executable, Proton or arguments of Sail's own apply.
+        if (saved.details.steamAppId && !saved.details.executablePath) {
+            return { argv: [], workingDirectory: '', executable: '', runtimeId: '', backend: 'steam',
+                steamAppId: String(saved.details.steamAppId), dllOverrides: '', reason: '' };
+        }
         let reason = '';
         try {
             const native = require('../runtime/native/protocol');
@@ -1019,7 +1037,7 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
             // Main-owned picker receipts or still-valid active permission only.
             const executablePath = input.baseSelectionId
                 ? consumeExecutionSelection(event, input.baseSelectionId, { purpose: 'base', gameId: input.gameId })
-                : approved?.executablePath || await chooseFile(dialog, { title: 'Choose this game’s executable' });
+                : approved?.executablePath || await chooseFile(dialog, { title: 'Choose this game’s executable', ...(await steamGamePickerStart(metadata.steamAppId)) });
             if (!executablePath) return { canceled: true };
             const selected = require('../runtime/proton/executable').selectLocalExecutable(executablePath, { ...nativeSetup, makeScriptRunnable: nativeSetup.allowScripts });
             const executable = selected.identity;

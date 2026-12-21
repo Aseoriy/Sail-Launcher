@@ -16,7 +16,7 @@ function validateDllOverrides(value = '') {
 function validateUmuEnvironment(value) {
     if (value === undefined) return undefined;
     if (!value || typeof value !== 'object' || Array.isArray(value)
-        || Object.keys(value).some(key => !['activity', 'prefix', 'proton', 'dllOverrides'].includes(key))
+        || Object.keys(value).some(key => !['activity', 'prefix', 'proton', 'dllOverrides', 'gameId'].includes(key))
         || !['preparation', 'game', 'installation'].includes(value.activity)) {
         throw nativeError('SAIL_PROTON_ENVIRONMENT', 'Invalid UMU environment binding.');
     }
@@ -26,8 +26,13 @@ function validateUmuEnvironment(value) {
             throw nativeError('SAIL_PROTON_ENVIRONMENT', 'UMU requires canonical private prefix and installed runtime paths.');
         }
     }
+    // umu turns "umu-<steam app id>" into SteamAppId/SteamGameId for the game. Only a game run carries one.
+    if (value.gameId !== undefined && (value.activity !== 'game' || typeof value.gameId !== 'string' || !/^umu-[1-9]\d{0,9}$/.test(value.gameId))) {
+        throw nativeError('SAIL_PROTON_ENVIRONMENT', 'Invalid UMU game id.');
+    }
     return { activity: value.activity, prefix: value.prefix, proton: value.proton,
-        ...(value.dllOverrides === undefined ? {} : { dllOverrides: validateDllOverrides(value.dllOverrides) }) };
+        ...(value.dllOverrides === undefined ? {} : { dllOverrides: validateDllOverrides(value.dllOverrides) }),
+        ...(value.gameId === undefined ? {} : { gameId: value.gameId }) };
 }
 
 function umuEnvironmentVariables(value) {
@@ -38,7 +43,7 @@ function umuEnvironmentVariables(value) {
     }
     const binding = validateUmuEnvironment(value);
     if (!binding) return {};
-    return { WINEPREFIX: binding.prefix, PROTONPATH: binding.proton, GAMEID: 'umu-default', STORE: 'none',
+    return { WINEPREFIX: binding.prefix, PROTONPATH: binding.proton, GAMEID: binding.gameId || 'umu-default', STORE: 'none',
         PROTON_VERB: 'waitforexitandrun', UMU_RUNTIME_UPDATE: binding.activity === 'game' ? '0' : '1',
         ...(binding.dllOverrides ? { WINEDLLOVERRIDES: binding.dllOverrides } : {}) };
 }

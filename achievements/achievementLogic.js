@@ -7,8 +7,10 @@ const STEAM_CACHE_SUMMARY_KEYS = new Set([
     'bhasanyachievements'
 ]);
 
+// Steam text can hold line breaks or tabs (e.g. "it!\nDarling"). The portable profile format rejects
+// control characters outright, so one such description used to make every library save fail.
 function cleanText(value, fallback = '') {
-    const text = value === undefined || value === null ? '' : String(value).trim();
+    const text = value === undefined || value === null ? '' : String(value).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
     return text || fallback;
 }
 

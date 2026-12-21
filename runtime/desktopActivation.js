@@ -9,12 +9,14 @@ function launchIdFromArguments(args) {
     return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id) ? id : null;
 }
 
-function createDesktopActivation({ initialArguments, getWindow }) {
+// onShow: called whenever Sail is brought forward (tray, Start menu, a second launch, a shortcut).
+function createDesktopActivation({ initialArguments, getWindow, onShow = null }) {
     let pending = launchIdFromArguments(initialArguments);
     let ready = false;
     function focus() {
         const window = getWindow();
         if (!window || window.isDestroyed()) return false;
+        if (onShow) onShow();
         if (window.isMinimized()) window.restore();
         window.show();
         window.focus();

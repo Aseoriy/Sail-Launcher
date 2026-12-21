@@ -330,7 +330,11 @@ module.exports = function (SailAPI, context) {
                 const computed = getComputedStyle(element);
                 if (computed.display === 'none' || computed.visibility === 'hidden') continue;
                 if (computed.position === 'fixed' && rect.width < width * 0.9 && rect.height < height * 0.9) continue;
-                const onEdge = rect.left <= edge || rect.top <= edge || rect.right >= width - edge || rect.bottom >= height - edge;
+                // A panel runs along most of the window edge it touches (sidebar, header, the main area). A card that
+                // only pokes past the bottom while you scroll is not one, so it keeps its own look (no frost).
+                const onSide = (rect.left <= edge || rect.right >= width - edge) && rect.height >= height * 0.5;
+                const onTopOrBottom = (rect.top <= edge || rect.bottom >= height - edge) && rect.width >= width * 0.5;
+                const onEdge = onSide || onTopOrBottom;
                 if (onEdge && paint(element, computed, keep, all.frost !== false)) stillPanels.add(element);
                 if (depth < 14) walk(element, depth + 1);
             }

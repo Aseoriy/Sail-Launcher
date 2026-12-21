@@ -51,6 +51,12 @@ function createRemoteDataClient(ipcRenderer) {
             if (appDetailsCache.size > APP_DETAILS_LIMIT) appDetailsCache.delete(appDetailsCache.keys().next().value);
             return data;
         },
+        // Store name + artwork paths for up to 50 app IDs at once.
+        async getSteamStoreItems(appIds) {
+            const ids = [...new Set((Array.isArray(appIds) ? appIds : []).map(String))].sort();
+            if (!ids.length) return { response: { store_items: [] } };
+            return (await invokeCoalesced(`steam.storeItems\n${ids.join(',')}`, { operation: 'steam.storeItems', appIds: ids })).data;
+        },
         async searchSteamStore(query) {
             return (await invoke({ operation: 'steam.storeSearch', query })).data;
         },

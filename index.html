@@ -5266,6 +5266,11 @@
             </div>
 
             <div id="nativeLaunchFields" hidden style="margin-top: 10px;">
+                <label id="steamLaunchRow" class="toggle-label" hidden style="margin-bottom: 10px;">
+                    <input type="checkbox" id="steamLaunchToggle">
+                    <div class="toggle-switch"></div>
+                    Play through Steam (same saves, Proton and shaders as Steam)
+                </label>
                 <label class="addf-label" for="wineDllOverridesInput">Wine DLL overrides</label>
                 <input id="wineDllOverridesInput" type="text" placeholder="xinput1_4=n,b" style="width:100%;box-sizing:border-box;">
                 <p class="addf-hint">For Geode: xinput1_4=n,b. These settings stay on this PC.</p>
@@ -5540,6 +5545,10 @@
             <div class="addf">
                 <label class="addf-label" for="customBannerPath">Cover image</label>
                 <div class="input-row"><input type="text" id="customBannerPath" data-i18n-ph="customCover" placeholder="Custom Cover Image (Optional)"><button id="browseBannerBtn" class="outline">Browse</button></div>
+            </div>
+            <div class="addf">
+                <label class="addf-label" for="customPortraitPath">Tall cover</label>
+                <div class="input-row"><input type="text" id="customPortraitPath" placeholder="Custom Tall Cover (Optional, for portrait layouts)"><button id="browsePortraitBtn" class="outline">Browse</button></div>
             </div>
             <div class="addf">
                 <label class="addf-label" for="shortcutIconPath">Shortcut icon</label>
@@ -6451,7 +6460,7 @@
                     </label>
                     <div class="acct-row">
                         <label class="acct-row-copy" for="languageSelect"><strong data-i18n="systemLang">Launcher Language</strong></label>
-                        <div class="acct-row-control"><select id="languageSelect">
+                        <div class="acct-row-control"><select id="languageSelect" data-no-translate>
                         <option value="english">English</option>
                         <option value="spanish">Español</option>
                         <option value="french">Français</option>
@@ -6514,16 +6523,20 @@
                 <h4 class="acct-group-title">Import installed games</h4>
                 <div class="acct-group">
                     <div class="acct-row">
-                        <div class="acct-row-copy"><strong>Steam</strong><span>Finds your Steam library folders and adds the games installed there.</span></div>
-                        <div class="acct-row-control"><button class="outline" id="importSteamBtn"><span style="font-size: 16px; margin-right: 8px;">🎮</span> Auto-Import Steam Games</button></div>
+                        <div class="acct-row-copy"><strong>Steam</strong><span>Finds your Steam library folders and adds the games installed there. Choose Games lets you pick which ones.</span></div>
+                        <div class="acct-row-control"><button class="outline" id="importSteamBtn"><span style="font-size: 16px; margin-right: 8px;">🎮</span> Auto-Import Steam Games</button><button class="outline" id="importSteamPickBtn" title="Scan first, then tick the Steam games to add">Choose Games...</button></div>
+                    </div>
+                    <div class="acct-row">
+                        <div class="acct-row-copy"><strong>Steam play data</strong><span>Brings in the play time and last-played dates Steam has for the Steam games in this library. Add Play Time adds Steam's time to Sail's, for games you played in both separately. Replace Play Time keeps the bigger of the two, for games you play through Steam from Sail. Pick the games, or all of them.</span></div>
+                        <div class="acct-row-control"><button class="outline" id="addSteamPlayTimeBtn" title="Add Steam's play time to Sail's">Add Play Time...</button><button class="outline" id="importSteamPlayDataBtn" title="Keep the bigger play time, Sail's or Steam's">Replace Play Time...</button></div>
                     </div>
                     <div class="acct-row">
                         <div class="acct-row-copy"><strong>Epic Games</strong><span>Adds games installed through the Epic Games Launcher.</span></div>
-                        <div class="acct-row-control"><button class="outline" id="importEpicBtn"><span style="font-size: 16px; margin-right: 8px;">🕹️</span> Auto-Import Epic Games</button></div>
+                        <div class="acct-row-control"><button class="outline" id="importEpicBtn"><span style="font-size: 16px; margin-right: 8px;">🕹️</span> Auto-Import Epic Games</button><button class="outline" id="importEpicPickBtn" title="Scan first, then tick the Epic games to add">Choose Games...</button></div>
                     </div>
                     <div class="acct-row">
                         <div class="acct-row-copy"><strong>GOG</strong><span>Adds games installed through GOG Galaxy.</span></div>
-                        <div class="acct-row-control"><button class="outline" id="importGogBtn"><span style="font-size: 16px; margin-right: 8px;">🚀</span> Auto-Import GOG Games</button></div>
+                        <div class="acct-row-control"><button class="outline" id="importGogBtn"><span style="font-size: 16px; margin-right: 8px;">🚀</span> Auto-Import GOG Games</button><button class="outline" id="importGogPickBtn" title="Scan first, then tick the GOG games to add">Choose Games...</button></div>
                     </div>
                 </div>
             </div>
@@ -7516,6 +7529,8 @@
             }
         });
         const nativeSessions = new Map();
+        // Steam games Sail started through Steam (Linux): gameId -> { phase: 'waiting' | 'running', startedAt }.
+        const steamPlayGames = new Map();
         const nativePendingActivities = new Map();
         const nativePendingGames = new Set();
         const compatibilityManager = require('./ui/compatibilityManager').installCompatibilityManager({
@@ -7550,13 +7565,24 @@
         function nativeRecoveryAvailable() { return process.platform === 'linux' && !!platformAvailability.support?.features.nativeRecovery.available; }
         function linuxDownloadLabel(gameId) { const state = linuxDownloadsUi.state(gameId); return state && state.phase !== 'ready' ? linuxDownloadsUi.label(state) : ''; }
         function nativeSessionStatus(gameId) {
+            if (steamPlayGames.has(String(gameId))) return require('./ui/nativeSessionStatus').steamStatus(steamPlayGames.get(String(gameId)));
             return require('./ui/nativeSessionStatus').sessionStatus(nativeSessions.get(String(gameId)), nativePendingGames.has(String(gameId)));
         }
         function nativeSessionText(gameId) { return nativeSessionStatus(gameId).label; }
         function receiveNativeState(state) {
             if (!localProfileLoaded || !nativeRecoveryAvailable()) return;
-            const previous = [...nativeSessions.keys()].join('|') + ':' + [...nativePendingGames].join('|');
-            const previousGames = new Set(nativeSessions.keys());
+            const steamKey = () => [...steamPlayGames].map(([id, item]) => `${id}=${item.phase}`).join('|');
+            const previous = [...nativeSessions.keys()].join('|') + ':' + [...nativePendingGames].join('|') + ':' + steamKey();
+            const previousGames = new Set([...nativeSessions.keys(), ...steamPlayGames.keys()]);
+            if (Array.isArray(state.steamPlay)) {
+                steamPlayGames.clear();
+                for (const item of state.steamPlay) {
+                    if (item.libraryKey !== currentRuntimeLibraryKey()) continue;
+                    steamPlayGames.set(String(item.gameId), item);
+                    const index = myGames.findIndex(game => String(game.id) === String(item.gameId));
+                    if (index >= 0 && item.phase === 'running') { runtimeSessionIds[index] = item.sessionId; sessionStartTimes[index] = item.startedAt; }
+                }
+            }
             nativeSessions.clear();
             nativePendingGames.clear(); nativePendingActivities.clear();
             for (const event of state.completedSessions || []) {
@@ -7572,15 +7598,15 @@
                 if (index >= 0) { runtimeSessionIds[index] = session.sessionId; sessionStartTimes[index] = session.startedAt; }
             }
             for (const id of previousGames) {
-                if (nativeSessions.has(id)) continue;
+                if (nativeSessions.has(id) || steamPlayGames.has(id)) continue;
                 const index = myGames.findIndex(game => String(game.id) === id);
                 delete runtimeSessionIds[index]; delete sessionStartTimes[index];
                 if (activeGameIndex === index) activeGameIndex = null;
             }
-            const runningChanged = previous !== [...nativeSessions.keys()].join('|') + ':' + [...nativePendingGames].join('|');
+            const runningChanged = previous !== [...nativeSessions.keys()].join('|') + ':' + [...nativePendingGames].join('|') + ':' + steamKey();
             if (viewingGameIndex !== null) { updateGamePageActionBar(); if (runningChanged) emitSailEvent('library'); }
             else if (runningChanged) renderGames();
-            for (const [id] of nativeSessions) {
+            for (const id of [...nativeSessions.keys(), ...steamPlayGames.keys()]) {
                 const index = myGames.findIndex(game => String(game.id) === id);
                 const status = document.getElementById(`status-${index}`);
                 if (status) { const display = nativeSessionStatus(id); status.textContent = display.label; status.title = display.detail; }
@@ -8004,6 +8030,16 @@
         let myGames = [];
         let customSections = [];
         let launcherProfileState = null;
+        // When this PC's library or settings last changed, as saved before this start. The time lives on
+        // the active profile (the state has no top-level updatedAt). Startup's own saves must not count,
+        // or a newer library from another PC would never come down.
+        let launcherLocalChangedAtBoot = null;
+        function localLauncherChangedAt() {
+            if (launcherLocalChangedAtBoot !== null) return launcherLocalChangedAtBoot;
+            const state = launcherProfileState;
+            const profile = state && Array.isArray(state.profiles) ? state.profiles.find(item => item.id === state.activeProfileId) : null;
+            return Date.parse(profile && profile.updatedAt || '') || 0;
+        }
         let accountUiState = { signedIn: false, user: null, profile: null };
         let remoteControlPlane = { profiles: [], libraries: [], presets: [], policies: [], connections: [], storage: null };
         const SYNC_CONFIDENCE_STORAGE_KEY = 'sailSyncConfidenceV2';
@@ -8077,8 +8113,8 @@
             spanish: { library: "Biblioteca", folders: "Carpetas", allGames: "Todos los juegos", favs: "Favoritos", new: "+ Nuevo", sysSpecs: "💻 Especificaciones", settings: "⚙️ Ajustes", addGame: "+ Añadir juego", search: "🔍 Buscar...", showAll: "Mostrar todo", steamOnly: "Solo Steam", customOnly: "Personalizados", ready: "Listo para jugar", play: "▶ Jugar", stop: "🛑 Detener", sync: "☁️ Sincronizar", manage: "⚙️ Gestionar", about: "Acerca del juego", reqs: "Requisitos", backLib: "⬅️ Volver", myLibrary: "Mi Biblioteca", appearance: "🎨 Apariencia", system: "⚙️ Sistema", advanced: "🛠️ Avanzado", dataBackup: "💾 Datos y Copia", appTheme: "Tema de la aplicación", edit: "✏️ Editar", exportTheme: "📤 Exportar Tema", importTheme: "📥 Importar Tema", appFont: "Fuente", importCustomFont: "Importar fuente...", autoStart: "Iniciar al iniciar sesión", exitWhenClosed: "Salir al cerrar (Desactivado = Minimizar)", disableDiscordRpc: "Desactivar Discord RPC", compactPage: "Página de juego compacta", systemLang: "Idioma del sistema", autoCloudSyncFolder: "Carpeta de sincronización", launcherData: "Datos del Launcher", export: "📤 Exportar", import: "📥 Importar", wipe: "🧨 Borrar todo", checkUpdates: "Buscar actualizaciones", isSteam: "¿Es de Steam?", gameName: "Nombre del juego", customCover: "Carátula (Opcional)", steamAppId: "App ID de Steam", gamePath: "Ruta del juego (.exe, .bat, .lnk)", shortcutIcon: "Icono de acceso directo (Opcional)", localSave: "Carpeta de guardado local", driveSave: "Carpeta de nube", saveGame: "Guardar Juego", tileShape: "Forma del icono", tileSize: "Tamaño del icono", recentlyPlayed: "Jugado recientemente", unplayed: "Nunca jugado", bigPicture: "📺 Pantalla Completa", extra: "✨ Extra", showSurpriseMe: "Mostrar botón 'Sorpréndeme'", showDynamicFolders: "Mostrar carpetas dinámicas", showFavoritesFolder: "Mostrar carpeta Favoritos", recentDays: "Período de Recientemente Jugado", stats: "📊 Estadísticas" },
             french: { library: "Bibliothèque", folders: "Dossiers", allGames: "Tous les jeux", favs: "Favoris", new: "+ Nouveau", sysSpecs: "💻 Système", settings: "⚙️ Paramètres", addGame: "+ Ajouter", search: "🔍 Rechercher...", showAll: "Tout afficher", steamOnly: "Steam uniq.", customOnly: "Personnalisé", ready: "Prêt à jouer", play: "▶ Jouer", stop: "🛑 Arrêter", sync: "☁️ Synchroniser", manage: "⚙️ Gérer", about: "À propos", reqs: "Configuration", backLib: "⬅️ Retour", myLibrary: "Ma Bibliothèque", appearance: "🎨 Apparence", system: "⚙️ Système", advanced: "🛠️ Avancé", dataBackup: "💾 Données & Sauvegarde", appTheme: "Thème de l'application", edit: "✏️ Éditer", exportTheme: "📤 Exporter", importTheme: "📥 Importer", appFont: "Police", importCustomFont: "Importer une police...", autoStart: "Démarrer à l'ouverture de session", exitWhenClosed: "Quitter à la fermeture (Désactivé = Réduire)", disableDiscordRpc: "Désactiver Discord RPC", compactPage: "Page de jeu compacte", systemLang: "Langue du système", autoCloudSyncFolder: "Dossier de synchronisation", launcherData: "Données du Lanceur", export: "📤 Exporter", import: "📥 Importer", wipe: "🧨 Effacer", checkUpdates: "Vérifier les MAJ", isSteam: "Jeu Steam ?", gameName: "Nom du jeu", customCover: "Affiche (Optionnel)", steamAppId: "App ID Steam", gamePath: "Chemin du jeu (.exe, .bat, .lnk)", shortcutIcon: "Icône de raccourci (Optionnel)", localSave: "Dossier de sauvegarde", driveSave: "Dossier Cloud", saveGame: "Sauvegarder", tileShape: "Forme de la tuile", tileSize: "Taille de la tuile", recentlyPlayed: "Récemment joué", unplayed: "Jamais joué", bigPicture: "📺 Grand écran", extra: "✨ Extra", showSurpriseMe: "Afficher le bouton 'Surprenez-moi'", showDynamicFolders: "Afficher les dossiers dynamiques", showFavoritesFolder: "Afficher le dossier Favoris", recentDays: "Période Récemment joué", stats: "📊 Stats" },
             german: { library: "Bibliothek", folders: "Ordner", allGames: "Alle Spiele", favs: "Favoriten", new: "+ Neu", sysSpecs: "💻 System", settings: "⚙️ Einstellungen", addGame: "+ Hinzufügen", search: "🔍 Suchen...", showAll: "Alle", steamOnly: "Nur Steam", customOnly: "Benutzerdef.", ready: "Bereit", play: "▶ Spielen", stop: "🛑 Stoppen", sync: "☁️ Sync", manage: "⚙️ Verwalten", about: "Über das Spiel", reqs: "Systemanforderungen", backLib: "⬅️ Zurück", myLibrary: "Meine Bibliothek", appearance: "🎨 Aussehen", system: "⚙️ System", advanced: "🛠️ Erweitert", dataBackup: "💾 Daten & Backup", appTheme: "App-Design", edit: "✏️ Bearbeiten", exportTheme: "📤 Exportieren", importTheme: "📥 Importieren", appFont: "Schriftart", importCustomFont: "Eigene Schriftart...", autoStart: "Beim Anmelden starten", exitWhenClosed: "Beenden beim Schließen (Aus = Minimieren)", disableDiscordRpc: "Discord RPC deaktivieren", compactPage: "Kompakte Spieleseite", systemLang: "Systemsprache", autoCloudSyncFolder: "Cloud-Sync-Ordner", launcherData: "Launcher-Daten", export: "📤 Exportieren", import: "📥 Importieren", wipe: "🧨 Löschen", checkUpdates: "Nach Updates suchen", isSteam: "Ist dieses Spiel auf Steam?", gameName: "Spielname", customCover: "Eigenes Cover (Optional)", steamAppId: "Steam App ID", gamePath: "Spielpfad (.exe, .bat, .lnk)", shortcutIcon: "Verknüpfungssymbol (Optional)", localSave: "Lokaler Speicherordner", driveSave: "Cloud-Speicherordner", saveGame: "Spiel speichern", tileShape: "Kachelform", tileSize: "Kachelgröße", recentlyPlayed: "Zuletzt gespielt", unplayed: "Nie gespielt", bigPicture: "📺 Vollbildmodus", extra: "✨ Extra", showSurpriseMe: "Button 'Überrasch mich' anzeigen", showDynamicFolders: "Dynamische Ordner anzeigen", showFavoritesFolder: "Favoriten-Ordner anzeigen", recentDays: "Zuletzt gespielt Zeitraum", stats: "📊 Statistiken" },
-            japanese: { library: "ライブラリ", folders: "フォルダ", allGames: "すべてのゲーム", favs: "お気に入り", new: "+ 新規", sysSpecs: "💻 システム", settings: "⚙️ 設定", addGame: "+ 追加", search: "🔍 検索...", showAll: "すべて表示", steamOnly: "Steamのみ", customOnly: "カスタムのみ", ready: "プレイ可能", play: "▶ プレイ", stop: "🛑 停止", sync: "☁️ 同期", manage: "⚙️ 管理", about: "ゲームについて", reqs: "システム要件", backLib: "⬅️ 戻る", myLibrary: "マイライブラリ", appearance: "🎨 外観", system: "⚙️ システム", advanced: "🛠️ 詳細", dataBackup: "💾 データ", appTheme: "テーマ", edit: "✏️ 編集", exportTheme: "📤 エクスポート", importTheme: "📥 インポート", appFont: "フォント", importCustomFont: "カスタムフォント...", autoStart: "PC起動時に開始", exitWhenClosed: "閉じた時に終了 (オフ=最小化)", disableDiscordRpc: "Discord RPCを無効化", compactPage: "コンパクトなゲームページ", systemLang: "システム言語", autoCloudSyncFolder: "クラウド同期フォルダ", launcherData: "ランチャーデータ", export: "📤 エクスポート", import: "📥 インポート", wipe: "🧨 データ消去", checkUpdates: "更新を確認", isSteam: "Steamのゲームですか？", gameName: "ゲーム名", customCover: "カスタムカバー (任意)", steamAppId: "Steam App ID", gamePath: "ゲームのパス (.exe, .bat, .lnk)", shortcutIcon: "アイコン (任意)", localSave: "ローlocalセーブフォルダ", driveSave: "クラウドセーブフォルダ", saveGame: "ゲームを保存", tileShape: "タイルの形", tileSize: "タイルのサイズ", recentlyPlayed: "最近プレイした", unplayed: "未プレイ", bigPicture: "📺 ビッグピクチャー", extra: "✨ エキストラ", showSurpriseMe: "「サプライズ」ボタンを表示", showDynamicFolders: "動的フォルダを表示", showFavoritesFolder: "お気に入りフォルダを表示", recentDays: "最近プレイした期間", stats: "📊 統計" },
-            koreana: { library: "라이브러리", folders: "폴더", allGames: "모든 게임", 즐겨찾기: "즐겨찾기", new: "+ 새로 만들기", sysSpecs: "💻 시스템 사양", settings: "⚙️ 설정", addGame: "+ 게임 추가", search: "🔍 검색...", showAll: "모두 보기", steamOnly: "Steam 전용", customOnly: "사용자 지정", ready: "플레이 준비 완료", play: "▶ 플레이", stop: "🛑 강제 종료", sync: "☁️ 동기화", manage: "⚙️ 관리", about: "게임 정보", reqs: "시스템 요구 사항", backLib: "⬅️ 뒤로", myLibrary: "내 라이브러리", appearance: "🎨 모양", system: "⚙️ 시스템", advanced: "🛠️ 고급", dataBackup: "💾 데이터", appTheme: "앱 테마", edit: "✏️ 편집", exportTheme: "📤 테마 내보내기", importTheme: "📥 테마 가져오기", appFont: "앱 글꼴", importCustomFont: "사용자 지정 글꼴...", autoStart: "PC 부팅 시 시작", exitWhenClosed: "닫을 때 종료", disableDiscordRpc: "Discord RPC 비활성화", compactPage: "컴팩트 게임 페이지", systemLang: "시스템 언어", autoCloudSyncFolder: "클라우드 동기화 폴더", launcherData: "런처 데이터", export: "📤 내보내기", import: "📥 가져오기", wipe: "🧨 초기화", checkUpdates: "업데이트 확인", isSteam: "Steam 게임입니까?", gameName: "게임 이름", customCover: "사용자 지정 표지 (선택)", steamAppId: "Steam App ID", gamePath: "게임 경로 (.exe, .bat, .lnk)", shortcutIcon: "바로 가기 아이콘 (선택)", localSave: "로컬 저장 폴더", driveSave: "클라우드 저장 폴더", saveGame: "게임 저장", tileShape: "타일 모양", tileSize: "타일 크기", recentlyPlayed: "최근 플레이", unplayed: "플레이하지 않음", bigPicture: "📺 빅 픽처 모드", extra: "✨ 추가 설정", showSurpriseMe: "'서프라이즈' 버튼 표시", showDynamicFolders: "동적 폴더 표시", showFavoritesFolder: "즐겨찾기 폴더 표시", recentDays: "최근 플레이 기준", stats: "📊 통계" },
+            japanese: { library: "ライブラリ", folders: "フォルダ", allGames: "すべてのゲーム", favs: "お気に入り", new: "+ 新規", sysSpecs: "💻 システム", settings: "⚙️ 設定", addGame: "+ 追加", search: "🔍 検索...", showAll: "すべて表示", steamOnly: "Steamのみ", customOnly: "カスタムのみ", ready: "プレイ可能", play: "▶ プレイ", stop: "🛑 停止", sync: "☁️ 同期", manage: "⚙️ 管理", about: "ゲームについて", reqs: "システム要件", backLib: "⬅️ 戻る", myLibrary: "マイライブラリ", appearance: "🎨 外観", system: "⚙️ システム", advanced: "🛠️ 詳細", dataBackup: "💾 データ", appTheme: "テーマ", edit: "✏️ 編集", exportTheme: "📤 エクスポート", importTheme: "📥 インポート", appFont: "フォント", importCustomFont: "カスタムフォント...", autoStart: "PC起動時に開始", exitWhenClosed: "閉じた時に終了 (オフ=最小化)", disableDiscordRpc: "Discord RPCを無効化", compactPage: "コンパクトなゲームページ", systemLang: "システム言語", autoCloudSyncFolder: "クラウド同期フォルダ", launcherData: "ランチャーデータ", export: "📤 エクスポート", import: "📥 インポート", wipe: "🧨 データ消去", checkUpdates: "更新を確認", isSteam: "Steamのゲームですか？", gameName: "ゲーム名", customCover: "カスタムカバー (任意)", steamAppId: "Steam App ID", gamePath: "ゲームのパス (.exe, .bat, .lnk)", shortcutIcon: "アイコン (任意)", localSave: "ローカルセーブフォルダ", driveSave: "クラウドセーブフォルダ", saveGame: "ゲームを保存", tileShape: "タイルの形", tileSize: "タイルのサイズ", recentlyPlayed: "最近プレイした", unplayed: "未プレイ", bigPicture: "📺 ビッグピクチャー", extra: "✨ エキストラ", showSurpriseMe: "「サプライズ」ボタンを表示", showDynamicFolders: "動的フォルダを表示", showFavoritesFolder: "お気に入りフォルダを表示", recentDays: "最近プレイした期間", stats: "📊 統計" },
+            koreana: { library: "라이브러리", folders: "폴더", allGames: "모든 게임", favs: "즐겨찾기", new: "+ 새로 만들기", sysSpecs: "💻 시스템 사양", settings: "⚙️ 설정", addGame: "+ 게임 추가", search: "🔍 검색...", showAll: "모두 보기", steamOnly: "Steam 전용", customOnly: "사용자 지정", ready: "플레이 준비 완료", play: "▶ 플레이", stop: "🛑 강제 종료", sync: "☁️ 동기화", manage: "⚙️ 관리", about: "게임 정보", reqs: "시스템 요구 사항", backLib: "⬅️ 뒤로", myLibrary: "내 라이브러리", appearance: "🎨 모양", system: "⚙️ 시스템", advanced: "🛠️ 고급", dataBackup: "💾 데이터", appTheme: "앱 테마", edit: "✏️ 편집", exportTheme: "📤 테마 내보내기", importTheme: "📥 테마 가져오기", appFont: "앱 글꼴", importCustomFont: "사용자 지정 글꼴...", autoStart: "PC 부팅 시 시작", exitWhenClosed: "닫을 때 종료", disableDiscordRpc: "Discord RPC 비활성화", compactPage: "컴팩트 게임 페이지", systemLang: "시스템 언어", autoCloudSyncFolder: "클라우드 동기화 폴더", launcherData: "런처 데이터", export: "📤 내보내기", import: "📥 가져오기", wipe: "🧨 초기화", checkUpdates: "업데이트 확인", isSteam: "Steam 게임입니까?", gameName: "게임 이름", customCover: "사용자 지정 표지 (선택)", steamAppId: "Steam App ID", gamePath: "게임 경로 (.exe, .bat, .lnk)", shortcutIcon: "바로 가기 아이콘 (선택)", localSave: "로컬 저장 폴더", driveSave: "클라우드 저장 폴더", saveGame: "게임 저장", tileShape: "타일 모양", tileSize: "타일 크기", recentlyPlayed: "최근 플레이", unplayed: "플레이하지 않음", bigPicture: "📺 빅 픽처 모드", extra: "✨ 추가 설정", showSurpriseMe: "'서프라이즈' 버튼 표시", showDynamicFolders: "동적 폴더 표시", showFavoritesFolder: "즐겨찾기 폴더 표시", recentDays: "최근 플레이 기준", stats: "📊 통계" },
             schinese: { library: "库", folders: "文件夹", allGames: "所有游戏", favs: "收藏", new: "+ 新建", sysSpecs: "💻 系统配置", settings: "⚙️ 设置", addGame: "+ 添加游戏", search: "🔍 搜索...", showAll: "显示全部", steamOnly: "仅Steam", customOnly: "仅自定义", ready: "准备就绪", play: "▶ 开始游戏", stop: "🛑 强制停止", sync: "☁️ 同步存档", manage: "⚙️ 管理游戏", about: "关于游戏", reqs: "系统需求", backLib: "⬅️ 返回库", myLibrary: "我的库", appearance: "🎨 外观", system: "⚙️ 系统", advanced: "🛠️ 高级", dataBackup: "💾 数据与备份", appTheme: "应用主题", edit: "✏️ 编辑", exportTheme: "📤 导出主题", importTheme: "📥 导入主题", appFont: "应用字体", importCustomFont: "导入自定义字体...", autoStart: "开机自动启动", exitWhenClosed: "关闭时退出", disableDiscordRpc: "禁用 Discord RPC", compactPage: "紧凑游戏页面", systemLang: "系统语言", autoCloudSyncFolder: "自动云同步文件夹", launcherData: "启动器数据", export: "📤 导出", import: "📥 导入", wipe: "🧨 清除数据", checkUpdates: "检查更新", isSteam: "这是Steam游戏吗？", gameName: "游戏名称", customCover: "自定义封面 (可选)", steamAppId: "Steam App ID", gamePath: "游戏路径 (.exe, .bat, .lnk)", shortcutIcon: "快捷方式图标 (可选)", localSave: "本地存档文件夹", driveSave: "云端存档文件夹", saveGame: "保存游戏", tileShape: "游戏磁贴形状", tileSize: "游戏磁贴大小", recentlyPlayed: "最近游玩", unplayed: "从未游玩", bigPicture: "📺 大屏幕模式", extra: "✨ 额外", showSurpriseMe: "显示“随机游戏”按钮", showDynamicFolders: "显示动态文件夹", showFavoritesFolder: "显示收藏文件夹", recentDays: "最近游玩时间范围", stats: "📊 统计" }
         };
 
@@ -8096,9 +8132,14 @@
         Object.assign(dict.koreana, { systemLang: '런처 언어', dataBackup: '💾 저장 & 데이터' });
         Object.assign(dict.schinese, { systemLang: '启动器语言', dataBackup: '💾 存档与数据' });
 
+        // Every language other than English comes from ui/uiTranslator.js, which translates the
+        // English text wherever it shows up (including UI built later). `dict` keeps the English labels.
+        const sailI18n = require('./ui/uiTranslator').createTranslator(document);
+        window.sailI18n = sailI18n;
+
         function applyTranslations() {
             const lang = globalSettings.language || 'english';
-            const d = dict[lang] || dict['english'];
+            const d = dict.english;
             document.querySelectorAll('[data-i18n]').forEach(el => {
                 const key = el.getAttribute('data-i18n');
                 if (d[key]) el.innerText = d[key];
@@ -8118,6 +8159,9 @@
             updateGamePageBackButton();
             // New label text loses the emoji span; mark it again so hidden icons stay hidden.
             applyButtonIcons();
+            sailI18n.setLanguage(lang);
+            // Native dialogs and the tray menu are translated in the main process.
+            try { require('electron').ipcRenderer.send('set-ui-language', lang); } catch (e) { }
         }
 
         let navHistory = [];
@@ -8257,7 +8301,7 @@
             return {
                 index, id: String(game.id), name: String(game.name || ''), steamAppId: game.steamAppId ? String(game.steamAppId) : '',
                 playtime: Number(game.playtime) || 0, lastPlayed: Number(game.lastPlayed) || 0, isFavorite: !!game.isFavorite,
-                isRunning: activeGameIndex === index || nativeSessions.has(String(game.id)),
+                isRunning: activeGameIndex === index || nativeSessions.has(String(game.id)) || steamPlayGames.has(String(game.id)),
                 achievements: { total: items.length, unlocked: items.filter(item => item && item.unlocked).length }
             };
         }
@@ -8267,6 +8311,17 @@
             return sailCustomBanner.customBannerUrl(game, { safeImageUrl: SafeDom.safeImageUrl,
                 fileExists: file => { try { return require('fs').statSync(file).isFile(); } catch (_) { return false; } } });
         }
+        function customPortraitUrl(game) {
+            return sailCustomBanner.customPortraitUrl(game, { safeImageUrl: SafeDom.safeImageUrl,
+                fileExists: file => { try { return require('fs').statSync(file).isFile(); } catch (_) { return false; } } });
+        }
+        // The same for a custom tall cover: its copy is sized by height (customPortrait, kept on this PC for now).
+        function customPortraitForSave(existing, nextPath) {
+            const previousPath = existing && existing.customPortraitPath || null;
+            if (!nextPath) return previousPath ? null : existing && existing.customPortrait || null;
+            if (nextPath === previousPath && existing.customPortrait) return existing.customPortrait;
+            try { return sailCustomBanner.portableBanner(require('electron').nativeImage, nextPath, { tall: true }) || null; } catch (_) { return null; }
+        }
         // A new or changed banner file gets a fresh small copy; a banner that only exists as a copy (from another device) is kept.
         function customBannerForSave(existing, nextPath) {
             const previousPath = existing && existing.customBannerPath || null;
@@ -8275,16 +8330,18 @@
             try { return sailCustomBanner.portableBanner(require('electron').nativeImage, nextPath) || null; } catch (_) { return null; }
         }
         // Electron cannot read WebP banners from a path, so Chromium decodes them and the copy is made from that.
-        async function decodedPortableBanner(file) {
+        async function decodedPortableBanner(file, { tall = false } = {}) {
             const bitmap = await createImageBitmap(new Blob([require('fs').readFileSync(file)]));
             try {
-                const width = Math.min(bitmap.width, 920);
-                const height = Math.max(1, Math.round(bitmap.height * width / bitmap.width));
+                // A tall cover is limited by its height, a banner by its width.
+                const scale = tall ? Math.min(1, 900 / bitmap.height) : Math.min(1, 920 / bitmap.width);
+                const width = Math.max(1, Math.round(bitmap.width * scale));
+                const height = Math.max(1, Math.round(bitmap.height * scale));
                 const canvas = document.createElement('canvas');
                 canvas.width = width;
                 canvas.height = height;
                 canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
-                return sailCustomBanner.portableBannerFromImage(require('electron').nativeImage.createFromDataURL(canvas.toDataURL('image/png')));
+                return sailCustomBanner.portableBannerFromImage(require('electron').nativeImage.createFromDataURL(canvas.toDataURL('image/png')), { tall });
             } finally {
                 bitmap.close();
             }
@@ -8294,14 +8351,20 @@
         function backfillPortableBanners() {
             if (backfillingPortableBanners) return;
             backfillingPortableBanners = true;
-            const pending = myGames.filter(game => game.customBannerPath && !game.customBanner);
+            const pending = [
+                ...myGames.filter(game => game.customBannerPath && !game.customBanner).map(game => ({ game, tall: false })),
+                ...myGames.filter(game => game.customPortraitPath && !game.customPortrait).map(game => ({ game, tall: true }))
+            ];
             let made = 0;
             const next = async () => {
-                const game = pending.shift();
-                if (!game) { backfillingPortableBanners = false; if (made) saveToMemory(); return; }
-                const copy = customBannerForSave({}, game.customBannerPath)
-                    || await decodedPortableBanner(game.customBannerPath).catch(() => '');
-                if (copy && myGames.includes(game) && !game.customBanner) { game.customBanner = copy; made++; }
+                const item = pending.shift();
+                if (!item) { backfillingPortableBanners = false; if (made) saveToMemory(); return; }
+                const { game, tall } = item;
+                const copy = tall
+                    ? customPortraitForSave({}, game.customPortraitPath) || await decodedPortableBanner(game.customPortraitPath, { tall: true }).catch(() => '')
+                    : customBannerForSave({}, game.customBannerPath) || await decodedPortableBanner(game.customBannerPath).catch(() => '');
+                const key = tall ? 'customPortrait' : 'customBanner';
+                if (copy && myGames.includes(game) && !game[key]) { game[key] = copy; made++; }
                 setTimeout(next, 150);
             };
             next();
@@ -8364,12 +8427,48 @@
             }
         }
 
+        // Steam store names and artwork (see ui/steamStoreArt.js): newer games keep their art in hashed folders,
+        // so the plain library_hero.jpg link is missing and the page used to fall back to the small header.
+        const steamStoreArt = require('./ui/steamStoreArt');
+        const steamStorePortraits = steamStoreArt.loadPortraitCache(localStorage);
+        const steamStoreAsked = new Set();
+        let steamStoreRefresh = null;
+        function refreshSteamStoreArt() {
+            if (!steamMetadataAvailable()) return Promise.resolve(false);
+            if (steamStoreRefresh) return steamStoreRefresh;
+            steamStoreRefresh = (async () => {
+                const ids = myGames.filter(game => steamStoreArt.needsStoreInfo(game, steamStorePortraits))
+                    .map(game => String(game.steamAppId)).filter(id => !steamStoreAsked.has(id));
+                let changed = false;
+                for (const batch of steamStoreArt.batches(ids)) {
+                    batch.forEach(id => steamStoreAsked.add(id));
+                    let infos;
+                    try { infos = steamStoreArt.storeInfoMap(await remoteData.getSteamStoreItems(batch)); }
+                    catch (_) { batch.forEach(id => steamStoreAsked.delete(id)); continue; }
+                    for (const id of batch) steamStorePortraits.set(id, (infos.get(id) || {}).portrait || '');
+                    for (const game of myGames) {
+                        const info = infos.get(String(game.steamAppId || ''));
+                        if (info && steamStoreArt.applyStoreInfo(game, info)) changed = true;
+                    }
+                }
+                steamStoreArt.savePortraitCache(localStorage, steamStorePortraits);
+                if (changed) {
+                    saveToMemory();
+                    renderSidebar();
+                    if (document.getElementById('gamePageView').style.display === 'block' && myGames[viewingGameIndex]) openGamePage(viewingGameIndex, true);
+                    else renderGames();
+                }
+                return changed;
+            })().finally(() => { steamStoreRefresh = null; });
+            return steamStoreRefresh;
+        }
+
         // kind: 'hero' (wide banner), 'portrait' (tall cover), 'header' (small wide capsule). Empty string when none exists.
         function sailGameCover(game, kind) {
             if (!game) return '';
             const appId = encodeURIComponent(String(game.steamAppId || ''));
             const steam = game.steamAppId && steamMetadataAvailable();
-            if (kind === 'portrait') return steam ? SafeDom.safeImageUrl(`https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appId}/library_600x900.jpg`, { allowSteam: true }) : '';
+            if (kind === 'portrait') return customPortraitUrl(game) || (steam ? SafeDom.safeImageUrl(steamStorePortraits.get(String(game.steamAppId)) || `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appId}/library_600x900.jpg`, { allowSteam: true }) : '');
             if (kind === 'header') return steam ? SafeDom.safeImageUrl(game.steamImageUrl || `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`, { allowSteam: true }) : customBannerUrl(game);
             const custom = customBannerUrl(game);
             if (custom) return custom;
@@ -8435,17 +8534,8 @@
                 updateThemeSelect();
                 saveToMemory();
             },
-            addSidebarItem: (name, icon, onClick) => {
-                const container = document.getElementById('customSectionsList');
-                const item = document.createElement('div');
-                item.className = 'section-item';
-                item.append(
-                    SafeDom.element(document, 'span', { className: 'folder-icon', text: String(icon || '').slice(0, 32) }),
-                    SafeDom.element(document, 'span', { className: 'folder-name', text: String(name || '').slice(0, 128) })
-                );
-                item.onclick = onClick;
-                container.appendChild(item);
-            },
+            // Returns a function that takes the item away again. Sail keeps the item through sidebar redraws.
+            addSidebarItem: (name, icon, onClick) => addPluginSidebarItem(startingPluginFolder, name, icon, onClick),
             onGameLaunch: (callback) => {
                 if (!window._pluginLaunchCallbacks) window._pluginLaunchCallbacks = [];
                 window._pluginLaunchCallbacks.push(callback);
@@ -8458,6 +8548,27 @@
         };
 
         let installedPlugins = []; // Track loaded plugin manifests
+
+        // Plugin items in the sidebar sit in the folder list, which renderSidebar empties; Sail keeps them and puts them back.
+        const pluginSidebarItems = require('./ui/pluginSidebarItems').createPluginSidebarItems();
+        // The plugin whose main function is running right now, for plugins that call window.SailAPI directly.
+        let startingPluginFolder = null;
+        function addPluginSidebarItem(owner, name, icon, onClick) {
+            const container = document.getElementById('customSectionsList');
+            const item = document.createElement('div');
+            item.className = 'section-item plugin-sidebar-item';
+            item.append(
+                SafeDom.element(document, 'span', { className: 'folder-icon', text: String(icon || '').slice(0, 32) }),
+                SafeDom.element(document, 'span', { className: 'folder-name', text: String(name || '').slice(0, 128) })
+            );
+            item.onclick = onClick;
+            container.appendChild(item);
+            return pluginSidebarItems.add(owner, item);
+        }
+        // Each plugin gets Sail's API with addSidebarItem tied to it, so its items go when it is stopped.
+        function pluginApiFor(folderName) {
+            return { ...window.SailAPI, addSidebarItem: (name, icon, onClick) => addPluginSidebarItem(folderName, name, icon, onClick) };
+        }
 
         // Plugins run with full access, so refuse the ones that cannot work on this system instead of failing later.
         const PluginDependencies = require('./ui/pluginDependencies');
@@ -8481,6 +8592,8 @@
             if (instance) {
                 startedPlugins.delete(folderName);
                 try { instance.dispose(); } catch (e) { console.error("[Plugin] dispose failed for", folderName, e); }
+                // Unloaded: its sidebar items go too. One without dispose() keeps running, and keeps its items.
+                pluginSidebarItems.dropOwner(folderName);
             }
         }
         function pluginEnabled(manifest) {
@@ -8608,7 +8721,10 @@
                             name: String(manifest.name || manifest._folderName), folder: manifest._folderName, version: String(manifest.version || ''),
                             settings: pluginSettingsStore.controller(manifest._folderName, { open: () => openPluginSettings(manifest._folderName) })
                         };
-                        const instance = pluginModule(window.SailAPI, context);
+                        let instance;
+                        startingPluginFolder = manifest._folderName;
+                        try { instance = pluginModule(pluginApiFor(manifest._folderName), context); }
+                        finally { startingPluginFolder = null; }
                         if (instance && typeof instance.dispose === 'function') runningPlugins.set(manifest._folderName, instance);
                     }
                 } else if (manifest.main.endsWith('.exe')) {
@@ -10839,7 +10955,7 @@
             try {
                 if (changeButton) {
                     changeButton.disabled = true;
-                    changeButton.textContent = 'Verifying Codeâ€¦';
+                    changeButton.textContent = 'Verifying Code…';
                 }
                 await invokeAccount('account-change-password', { password, nonce });
                 document.getElementById('accountNewPassword').value = '';
@@ -11320,6 +11436,7 @@
             if (window.SailAchievements) window.SailAchievements.syncLibrary({ render: false }).catch(() => {});
             initializeRuntimeRecovery().catch(error => console.error('Profile runtime recovery failed:', error));
             linuxDownloadsUi.refresh().catch(error => platformAvailability.notice(error.message));
+            refreshSteamStoreArt().catch(() => {});
         }
 
         window.switchLauncherProfile = async function () {
@@ -12728,6 +12845,7 @@
                 const bootstrap = await ipcRenderer.invoke('profiles-bootstrap');
                 if (bootstrap && bootstrap.success && bootstrap.data) {
                     launcherProfileState = bootstrap.data.state;
+                    launcherLocalChangedAtBoot = localLauncherChangedAt();
                     const snapshot = bootstrap.data.snapshot || {};
                     myGames = Array.isArray(snapshot.myGames) ? snapshot.myGames : myGames;
                     customSections = Array.isArray(snapshot.customSections) ? snapshot.customSections : customSections;
@@ -12870,10 +12988,7 @@
             applyMotionSettings();
             applyTileShape(globalSettings.tileShape);
             applyTranslations(); applyLegacySettings();
-            document.body.classList.toggle('hide-stars', globalSettings.hideStars);
-            document.body.classList.toggle('full-tile-image', globalSettings.fullTileImage);
-            document.body.classList.toggle('vertical-cards', globalSettings.verticalCards);
-            document.body.classList.add('tile-size-' + globalSettings.tileSize);
+            applyLibraryCardClasses();
             document.body.classList.toggle('transparent-settings-mode', globalSettings.transparentSettings);
 
             document.getElementById('defaultDriveFolderInput').value = globalSettings.defaultDriveFolder || '';
@@ -13835,7 +13950,7 @@
                     });
                     if (!versions || !versions.length) return;
                     const latest = versions[0];
-                    const localTime = Date.parse(launcherProfileState && launcherProfileState.updatedAt || '') || 0;
+                    const localTime = localLauncherChangedAt();
                     const remoteTime = Date.parse(latest.created_at || 0) || 0;
                     if (remoteTime <= localTime + 5000) return;
                     const target = await invokeAccount('profiles-create-portable-download-transfer');
@@ -13875,7 +13990,7 @@
                         cloudTime = new Date(latestCloudVersion.date.replace(' ', 'T')).getTime();
                     }
 
-                    const localTime = Date.parse(launcherProfileState && launcherProfileState.updatedAt || '') || 0;
+                    const localTime = localLauncherChangedAt();
 
                     if (cloudTime > localTime + 5000) {
                         const target = await ipcRenderer.invoke('cloud-create-download-transfer', {
@@ -14426,7 +14541,7 @@
             localAuthorityDraft = { execution: false, save: false, tracking: false, companion: false, executableSelectionId: '', saveSelectionId: '', trackingSelectionId: '' };
             updateLocalSetupPickerUi();
             renderGameConfigEntriesEditor();
-            editingIndex = -1; document.getElementById('modalTitle').innerText = dict[globalSettings.language || 'english'].addGame || "Add Game";
+            editingIndex = -1; document.getElementById('modalTitle').innerText = dict.english.addGame || "Add Game";
         }
 
         window.updateDisableLocalSavesUI = function() {
@@ -14503,11 +14618,14 @@
             }
             resContainer.replaceChildren(SafeDom.element(document, 'div', { text: 'Searching…' }));
             try {
-                const data = await remoteData.searchSteamApps(query);
-
-                let items = [];
-                if (Array.isArray(data)) items = data;
-                else if (data && data.value) items = data.value;
+                // Steam Community's app search misses newer games, so the store search is asked as well.
+                const [community, store] = await Promise.allSettled([remoteData.searchSteamApps(query), remoteData.searchSteamStore(query)]);
+                if (community.status === 'rejected' && store.status === 'rejected') throw community.reason;
+                if (document.getElementById('steamSearchInput').value.trim() !== query) return;
+                const data = community.status === 'fulfilled' ? community.value : [];
+                const items = steamStoreArt.mergeSearchResults(query,
+                    Array.isArray(data) ? data : (data && data.value) || [],
+                    store.status === 'fulfilled' ? store.value : null);
 
                 if (items.length > 0) {
                     const rows = [];
@@ -14788,7 +14906,7 @@
             if (viewingGameIndex === null) return;
             const game = myGames[viewingGameIndex];
             const content = document.getElementById('detailsContent');
-            const d = dict[globalSettings.language || 'english'];
+            const d = dict.english;
             openModal('detailsModal');
             const close = SafeDom.element(document, 'button', { className: 'close-x', text: '✕', ariaLabel: 'Close game information' });
             close.addEventListener('click', () => closeModal('detailsModal'));
@@ -15224,11 +15342,20 @@
             }
         }
 
-        async function removeGameFromLibrary(index) {
+        // Asks how to remove a game: keep its Sail data (playtime, achievements, settings) for a later
+        // re-add, or wipe it. Answers 'keep', 'wipe' or null when cancelled.
+        function askRemoveGame(name) {
+            return sailChoice(`Remove “${String(name || 'this game').slice(0, 120)}” from your library?\n\nIts installed files will not be deleted.`, [
+                { value: 'keep', icon: 'folder', label: 'Remove, keep its stats', description: 'Its playtime, achievements and settings are kept and come back if you add it again.' },
+                { value: 'wipe', icon: 'file', label: 'Remove and wipe its stats', description: 'Its playtime, achievements and settings are deleted. This can\'t be undone.' }
+            ], { title: 'Remove this game?', cancelText: 'Keep it', tone: 'info' });
+        }
+
+        async function removeGameFromLibrary(index, { keepSailData = true } = {}) {
             const game = myGames[index];
             if (!game) return false;
             try {
-                const result = await invokeAccount('profiles-remove-game', { gameId: String(game.id) });
+                const result = await invokeAccount('profiles-remove-game', { gameId: String(game.id), keepSailData: keepSailData !== false });
                 myGames = Array.isArray(result.snapshot && result.snapshot.myGames)
                     ? result.snapshot.myGames
                     : myGames.filter(item => String(item && item.id || '') !== String(game.id));
@@ -15577,9 +15704,35 @@
                 for (const id of ['perGameAdminToggle', 'highPriorityToggle', 'browseCompanionBtn', 'browsePreLaunchBtn', 'browsePostLaunchBtn']) {
                     document.getElementById(id).disabled = nativeGamesAvailable();
                 }
+                const approveExecutionButton = document.getElementById('approveLocalExecutionBtn');
+                approveExecutionButton.textContent = 'Save launch options';
+                // A Steam game can play through Steam itself: Steam's Proton, prefix, saves, shader cache and video codecs.
+                const steamLaunchToggle = document.getElementById('steamLaunchToggle');
+                const steamGame = /^[1-9]\d{0,9}$/.test(String(game.steamAppId || '')) && !game.isRom;
+                document.getElementById('steamLaunchRow').hidden = !steamGame;
+                steamLaunchToggle.checked = false;
+                let loadedSetup = null;
+                const describeSteamLaunch = () => {
+                    if (!steamLaunchToggle.checked) return false;
+                    approveExecutionButton.textContent = 'Save launch options';
+                    localExecutionStatus.textContent = loadedSetup?.backend === 'steam'
+                        ? 'Plays through Steam with Steam’s own Proton, saves and shader cache. Sail counts playtime while it runs.'
+                        : 'Saving switches this game to play through Steam, with the same saves as Steam. Turn this off to keep Sail’s own Proton setup.';
+                    return true;
+                };
                 if (nativeGamesAvailable()) {
                     invokeAccount('authority-get-native-setup', { gameId: String(game.id) }).then(setup => {
                         if (!isCurrentSettings()) return;
+                        loadedSetup = setup;
+                        // No executable on this PC yet (a Linux Steam import, or a game synced from another PC):
+                        // saving has to ask which file to run, so the button says so instead of surprising with a picker.
+                        const needsExecutable = !setup.executable && !executableSelectionId;
+                        steamLaunchToggle.checked = steamGame && (setup.backend === 'steam' || needsExecutable);
+                        steamLaunchToggle.onchange = () => { if (!describeSteamLaunch()) {
+                            approveExecutionButton.textContent = !setup.executable && !executableSelectionId ? 'Choose executable and save…' : 'Save launch options';
+                            localExecutionStatus.textContent = setup.executable ? `Plays with Sail’s own Proton setup: ${setup.executable}.` : 'Saving asks you to pick the file to run (the picker opens in its Steam folder).';
+                        } };
+                        approveExecutionButton.textContent = needsExecutable ? 'Choose executable and save…' : 'Save launch options';
                         launchArgsInput.value = JSON.stringify(setup.argv);
                         dllOverridesInput.value = setup.dllOverrides || '';
                         document.getElementById('nativeLaunchPaths').textContent = `Executable: ${setup.executable || 'selected for first setup'}. Working folder: ${setup.workingDirectory || 'executable’s folder (shown when saving)'}.`;
@@ -15587,7 +15740,10 @@
                         protonSaves.setWindowsGame(['proton-umu', 'wine'].includes(setup.backend));
                         protonInstallation.refresh().catch(() => {});
                         launchArgsInput.title = 'JSON array of literal arguments. Empty strings are preserved; no shell is used.';
-                        localExecutionStatus.textContent = executableSelectionId ? 'Windows game added. Choose Proton or Wine, then update local launch setup.' : setup.reason || `${['proton-umu', 'wine'].includes(setup.backend) ? 'Windows executable' : 'Native executable'}: ${setup.executable || 'choose when applying'}. Working directory: ${setup.workingDirectory || 'choose independently when applying'}.`;
+                        localExecutionStatus.textContent = executableSelectionId ? 'Windows game added. Choose Proton or Wine, then update local launch setup.'
+                            : needsExecutable ? `This game has no executable set up on this PC yet. Saving asks you to pick the file to run${/^[1-9]\d{0,9}$/.test(String(game.steamAppId || '')) ? ' (the picker opens in its Steam folder)' : ''}.`
+                            : setup.reason || `${['proton-umu', 'wine'].includes(setup.backend) ? 'Windows executable' : 'Native executable'}: ${setup.executable || 'choose when applying'}. Working directory: ${setup.workingDirectory || 'choose independently when applying'}.`;
+                        describeSteamLaunch();
                     }).catch(error => { localExecutionStatus.textContent = safeSyncErrorMessage(error); });
                 }
                 localExecutionStatus.textContent = game.localSetupStatus === 'active'
@@ -15596,6 +15752,12 @@
                 document.getElementById('approveLocalExecutionBtn').onclick = async () => {
                     localExecutionStatus.textContent = nativeGamesAvailable() ? 'Saving local launch setup…' : 'Choose local files in the Windows picker…';
                     try {
+                        if (nativeGamesAvailable() && steamGame && steamLaunchToggle.checked) {
+                            if (loadedSetup?.backend !== 'steam') await configureSteamLaunch(game);
+                            loadedSetup = { ...(loadedSetup || {}), backend: 'steam' };
+                            localExecutionStatus.textContent = 'This game now plays through Steam. Sail counts playtime while it runs.';
+                            return;
+                        }
                         if (selectedExecutableBackend === 'proton-umu' && !document.getElementById('protonRuntimeSelect').value) {
                             localExecutionStatus.textContent = 'Choose or add a Proton or Wine version before updating this Windows game’s setup.';
                             return;
@@ -15621,6 +15783,7 @@
                         localExecutionStatus.textContent = result && result.canceled
                             ? 'Local setup was not changed.' : (nativeGamesAvailable() && document.getElementById('protonRuntimeSelect').value ? 'Windows setup saved. Check compatibility status before playing.' : 'Local launch setup is ready on this PC.');
                         if (!result || !result.canceled) {
+                            approveExecutionButton.textContent = 'Save launch options';
                             if (options) { launchArgsInput.value = JSON.stringify(options.argv); dllOverridesInput.value = options.dllOverrides; }
                             const refreshed = await invokeAccount('profiles-load-active');
                             const refreshedGame = (refreshed.snapshot.myGames || []).find(item => item.id === game.id);
@@ -15662,10 +15825,12 @@
             };
 
             document.getElementById('deleteFromPageBtn').onclick = async () => {
-                if (await sailConfirm("Remove this game from your library?\n\nIts installed files will not be deleted.")) {
-                    const index = viewingGameIndex;
+                const viewed = myGames[viewingGameIndex];
+                const choice = viewed ? await askRemoveGame(viewed.name) : null;
+                if (choice) {
+                    const index = myGames.findIndex(item => item && item.id === viewed.id);
                     closeModal('gameSettingsModal');
-                    await removeGameFromLibrary(index);
+                    if (index >= 0) await removeGameFromLibrary(index, { keepSailData: choice === 'keep' });
                 }
             };
 
@@ -16209,7 +16374,7 @@
                         await updateRuntimePostExit(jobId, 'save', 'running', 'local-backup-complete', null, 'local-backup');
                         if (statusText) {
                             statusText.innerText = "Local Backup Complete!";
-                            setTimeout(() => statusText.innerText = dict[globalSettings.language || 'english'].ready || "Ready to Play", 2000);
+                            setTimeout(() => statusText.innerText = dict.english.ready || "Ready to Play", 2000);
                         }
                     } catch (error) {
                         succeeded = false;
@@ -16233,8 +16398,8 @@
 
             await updateRuntimePostExit(jobId, 'save', succeeded ? 'complete' : 'retry', succeeded ? 'finished' : 'retry-required', failure);
             // Steps that had nothing to do leave the waiting text behind; never leave it showing.
-            if (statusText && statusText.innerText === "Waiting for game release...") {
-                statusText.innerText = dict[globalSettings.language || 'english'].ready || "Ready to Play";
+            if (statusText && [ "Waiting for game release...", window.sailI18n.t("Waiting for game release...") ].includes(statusText.innerText)) {
+                statusText.innerText = dict.english.ready || "Ready to Play";
             }
             return succeeded;
         }
@@ -16272,10 +16437,10 @@
                             });
                             if (statusText) {
                                 statusText.innerText = ok ? "Restore Complete!" : "Restore Failed!";
-                                setTimeout(() => statusText.innerText = dict[globalSettings.language || 'english'].ready || "Ready to Play", 2000);
+                                setTimeout(() => statusText.innerText = dict.english.ready || "Ready to Play", 2000);
                             }
                         } else {
-                            if (statusText) { statusText.innerText = "No backups found!"; setTimeout(() => statusText.innerText = dict[globalSettings.language || 'english'].ready || "Ready to Play", 2000); }
+                            if (statusText) { statusText.innerText = "No backups found!"; setTimeout(() => statusText.innerText = dict.english.ready || "Ready to Play", 2000); }
                         }
                     } catch (e) {
                         if (statusText) statusText.innerText = "Restore Failed: " + (e.message || e);
@@ -16296,7 +16461,7 @@
             renderCloudSaveBadges(game);
             const infoBtn = document.getElementById('gpInfoBtn');
             const statusText = document.getElementById('gpStatusText');
-            const d = dict[globalSettings.language || 'english'];
+            const d = dict.english;
 
             playBtn.onclick = () => launchGame(viewingGameIndex);
             stopBtn.onclick = () => forceStopGame(viewingGameIndex);
@@ -16310,6 +16475,10 @@
             if (nativeRecoveryAvailable() && protonFirstLaunchUi.active(game.id)) {
                 playBtn.innerText = 'Setting up…'; playBtn.classList.add('running'); stopBtn.style.display = 'block';
                 statusText.innerText = protonFirstLaunchUi.label(game.id); statusText.title = 'Setup uses this game’s Windows environment and does not count as gameplay.';
+            } else if (nativeRecoveryAvailable() && steamPlayGames.has(String(game.id))) {
+                playBtn.innerText = steamPlayGames.get(String(game.id)).phase === 'running' ? 'Running…' : 'Starting…';
+                playBtn.classList.add('running'); stopBtn.style.display = 'block';
+                statusText.innerText = nativeSessionText(game.id); statusText.title = nativeSessionStatus(game.id).detail;
             } else if (nativeRecoveryAvailable() && nativeSessions.has(String(game.id))) {
                 const session = nativeSessions.get(String(game.id));
                 playBtn.innerText = session.native.phase === 'tracking-lost' ? 'Unknown'
@@ -17043,7 +17212,7 @@
                     finishSyncConfidence('paused');
                     if (sailCloudSignedOut && statusText) {
                         statusText.innerText = 'Cloud save paused: sign in to Sail Cloud.';
-                        setTimeout(() => statusText.innerText = dict[globalSettings.language || 'english'].ready || "Ready to Play", 4000);
+                        setTimeout(() => statusText.innerText = dict.english.ready || "Ready to Play", 4000);
                     }
                     return true;
                 }
@@ -17167,12 +17336,20 @@
                     if (indicator) indicator.style.display = 'none';
                 }
                 if (statusText) {
-                    setTimeout(() => statusText.innerText = dict[globalSettings.language || 'english'].ready || "Ready to Play", 2000);
+                    setTimeout(() => statusText.innerText = dict.english.ready || "Ready to Play", 2000);
                 }
             }
             return succeeded;
         }
 
+        async function configureSteamLaunch(game) {
+            await invokeAccount('authority-configure-steam', { gameId: String(game.id), steamAppId: String(game.steamAppId) });
+            const refreshed = await invokeAccount('profiles-load-active');
+            const current = (refreshed.snapshot.myGames || []).find(item => item.id === game.id);
+            if (current) Object.assign(game, current);
+            document.dispatchEvent(new CustomEvent('sail-local-execution-changed', { detail: { gameId: String(game.id) } }));
+            return true;
+        }
         async function openFirstPlaySettings(game) {
             const index = myGames.findIndex(item => String(item.id) === String(game.id));
             if (index < 0) throw Error('This game is no longer in the active library.');
@@ -17193,6 +17370,9 @@
             }
             const saved = await invokeAccount('authority-get-native-setup', { gameId: String(game.id) });
             if (library !== currentRuntimeLibraryKey()) throw Error('The active library changed during setup.');
+            if (saved.backend === 'steam') return true;
+            // A Steam game with no launch setup on this PC plays through Steam when Steam has it installed.
+            if (!saved.executable && /^[1-9]\d{0,9}$/.test(String(game.steamAppId || '')) && await configureSteamLaunch(game).catch(() => false)) return true;
             if (!saved.executable || (['proton-umu', 'wine'].includes(saved.backend) && !saved.runtimeId)) { await openFirstPlaySettings(game); return false; }
             const wineSupport = platformAvailability.support?.features.standaloneWine;
             if (saved.backend === 'wine' && !wineSupport?.available) throw Error(wineSupport?.reason || 'Standalone Wine launching is awaiting verification.');
@@ -17355,6 +17535,10 @@
                             processRuntimePostExitJob(index, event).catch(error => console.error('Post-exit save work failed:', safeSyncErrorMessage(error)));
                         }
                     }
+                } else if (nativeRecoveryAvailable()) {
+                    // A game played through Steam: Steam keeps its saves, so only the playtime is Sail's.
+                    steamPlayGames.delete(String(event.gameId));
+                    refreshRunningState(index);
                 } else await processRuntimePostExitJob(index, event);
             } catch (error) {
                 if (event.provider === 'linux-native') platformAvailability.notice(`Playtime save is still pending: ${error.message}`);
@@ -17478,6 +17662,13 @@
             if (nativeRecoveryAvailable()) {
                 try {
                     if (protonFirstLaunchUi.active(game.id)) { await protonFirstLaunchUi.cancel(game.id); return; }
+                    if (steamPlayGames.has(String(game.id))) {
+                        const reference = activeAuthorityReference((await gameAuthorityStatus(game)).execution, 'terminate', 'Current permission to stop this game');
+                        const result = await ipcRenderer.invoke('steam-play-stop', { gameId: String(game.id), capabilityId: reference.capabilityId, expectedRevision: reference.expectedRevision });
+                        receiveNativeState(await ipcRenderer.invoke('runtime-recovery-state'));
+                        if (!result.stopped) platformAvailability.notice('Steam is no longer running this game.');
+                        return;
+                    }
                     const session = nativeSessions.get(String(game.id));
                     if (!session) throw new Error('This game has no active native session.');
                     const status = await gameAuthorityStatus(game);
@@ -17614,10 +17805,10 @@
             const game = myGames[index];
             if (!game) return;
             const id = String(game.id);
-            if (!await sailConfirm(`Remove “${String(game.name || 'this game').slice(0, 120)}” from your library?\n\nIts installed files will not be deleted.`,
-                { confirmText: 'Remove' })) return;
+            const choice = await askRemoveGame(game.name);
+            if (!choice) return;
             const at = myGames.findIndex(item => String(item && item.id) === id);
-            if (at >= 0) await removeGameFromLibrary(at);
+            if (at >= 0) await removeGameFromLibrary(at, { keepSailData: choice === 'keep' });
         }
 
         // Library views: grid, list, and split (a game list beside a large detail panel, like Steam's
@@ -17693,7 +17884,7 @@
             list.replaceChildren(...librarySplitOrder.map(index => {
                 const game = myGames[index];
                 const active = index === selected;
-                const running = activeGameIndex === index;
+                const running = activeGameIndex === index || steamPlayGames.has(String(game.id));
                 const icon = SafeDom.element(document, 'span', { className: 'lsplit-icon' });
                 const art = sailGameCover(game, 'header') || gameCoverUrl(game);
                 if (art) icon.style.backgroundImage = `url("${String(art).replace(/"/g, '%22')}")`;
@@ -17722,7 +17913,7 @@
             const heroArt = sailGameCover(game, 'hero');
             if (heroArt) hero.style.backgroundImage = `url("${String(heroArt).replace(/"/g, '%22')}")`;
             hero.append(SafeDom.element(document, 'h2', { className: 'lsplit-title', text: String(game.name || '').slice(0, 256) }));
-            const running = activeGameIndex === index;
+            const running = activeGameIndex === index || steamPlayGames.has(String(game.id));
             const play = SafeDom.element(document, 'button', { className: 'lsplit-play', type: 'button', text: running ? '🛑 Stop' : '▶ Play' });
             play.addEventListener('click', () => running ? forceStopGame(index) : launchGame(index));
             const page = SafeDom.element(document, 'button', { className: 'outline', type: 'button', text: 'Game page' });
@@ -17839,7 +18030,7 @@
             gameGrid.replaceChildren();
             const searchQuery = document.getElementById('searchInput').value.toLowerCase();
             const filterMode = document.getElementById('sortFilter').value;
-            const d = dict[globalSettings.language || 'english'];
+            const d = dict.english;
 
             let filtered = [];
             for (let i = 0; i < myGames.length; i++) { filtered.push({ game: myGames[i], originalIndex: i }); }
@@ -17951,8 +18142,11 @@
 
                 let imageNode = null;
                 const customBanner = customBannerUrl(game);
+                // Layout plugins swap a card's image for the tall cover, so a changed or removed tall cover must
+                // get a fresh image instead of the reused, already swapped one.
+                const tallCover = customPortraitUrl(game);
                 if (customBanner) {
-                    imageNode = reusableImage(imagePool, imageReuseKey(game.id, 'banner', customBanner), () => {
+                    imageNode = reusableImage(imagePool, imageReuseKey(game.id, 'banner', customBanner, tallCover), () => {
                         const image = SafeDom.element(document, 'img', { className: 'card-banner' });
                         image.loading = 'lazy'; image.decoding = 'async'; image.alt = '';
                         return SafeDom.setImageSource(image, customBanner, { allowFile: true, allowData: true, maxDataLength: sailCustomBanner.MAX_BANNER_DATA_URL, hideInvalid: true }) ? image : null;
@@ -17960,7 +18154,7 @@
                 } else if (game.steamAppId && steamMetadataAvailable()) {
                     const heroUrl = game.steamHeroUrl || `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${game.steamAppId}/library_hero.jpg`;
                     const fallbackUrl = game.steamImageUrl || `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${game.steamAppId}/header.jpg`;
-                    imageNode = reusableImage(imagePool, imageReuseKey(game.id, 'steam', heroUrl, fallbackUrl), () => {
+                    imageNode = reusableImage(imagePool, imageReuseKey(game.id, 'steam', heroUrl, fallbackUrl, tallCover), () => {
                         const image = SafeDom.element(document, 'img', { className: 'card-banner' });
                         image.loading = 'lazy'; image.decoding = 'async'; image.alt = '';
                         if (!SafeDom.setImageSource(image, heroUrl, { allowSteam: true, hideInvalid: true })) return null;
@@ -17982,7 +18176,7 @@
                         : (d.ready || 'Ready to Play'))) + timeStr;
 
                 const stopButton = SafeDom.element(document, 'button', { className: 'tile-stop-btn', text: '🛑 Stop' });
-                stopButton.style.display = activeGameIndex === masterIndex || nativeSessions.has(String(game.id)) ? 'block' : 'none';
+                stopButton.style.display = activeGameIndex === masterIndex || nativeSessions.has(String(game.id)) || steamPlayGames.has(String(game.id)) ? 'block' : 'none';
                 const favorite = SafeDom.element(document, 'div', { className: `fav-btn ${game.isFavorite ? 'active' : ''}`, text: '★' });
                 const textArea = SafeDom.element(document, 'div', { className: 'card-text-area' }, [
                     SafeDom.element(document, 'h2', { className: 'card-title', text: String(game.name || '').slice(0, 256) }),
@@ -18043,6 +18237,21 @@
             if (game.iconData) return game.iconData;
             return '';
         }
+        // The Continue Playing picture's size, per game, kept on this PC (localStorage: the synced settings drop keys they don't know).
+        const CONTINUE_SCALE_KEY = 'sailContinueCoverScale';
+        function continueCoverScales() {
+            try { const v = JSON.parse(localStorage.getItem(CONTINUE_SCALE_KEY) || '{}'); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch (_) { return {}; }
+        }
+        function continueCoverScale(game) {
+            const v = Number(continueCoverScales()[String(game && game.id)]);
+            return Number.isFinite(v) && v >= 0.5 && v <= 2 ? v : 1;
+        }
+        function saveContinueCoverScale(game, scale) {
+            if (!game || game.id === undefined || game.id === null) return;
+            const all = continueCoverScales();
+            if (Math.abs(scale - 1) < 0.005) delete all[String(game.id)]; else all[String(game.id)] = Math.round(scale * 100) / 100;
+            try { localStorage.setItem(CONTINUE_SCALE_KEY, JSON.stringify(all)); } catch (_) { }
+        }
         function renderContinuePlaying() {
             const el = document.getElementById('continuePlayingCard');
             if (!el) return;
@@ -18064,9 +18273,21 @@
             const safeCover = SafeDom.safeImageUrl(cover, {
                 allowFile: true, allowData: true, allowSteam: true, maxDataLength: 2 * 1024 * 1024
             });
-            el.style.backgroundImage = safeCover
-                ? `linear-gradient(100deg, rgba(6,6,10,0.92) 18%, rgba(6,6,10,0.45) 58%, transparent), url("${safeCover}")`
-                : 'none';
+            // The picture goes in CSS variables: the banner draws it whole on the right and blurred behind (see .continue-card).
+            el.style.backgroundImage = 'none';
+            el.dataset.cover = safeCover || '';
+            if (safeCover) {
+                el.style.setProperty('--continue-cover', `url("${safeCover}")`);
+                const probe = new Image();
+                probe.onload = () => {
+                    if (el.dataset.cover === safeCover && probe.naturalWidth && probe.naturalHeight) el.style.setProperty('--continue-art-ratio', String(probe.naturalWidth / probe.naturalHeight));
+                };
+                el.style.removeProperty('--continue-art-ratio');
+                probe.src = safeCover;
+            } else {
+                el.style.removeProperty('--continue-cover');
+                el.style.removeProperty('--continue-art-ratio');
+            }
             const meta = [hrs ? `🕒 ${hrs}` : '', lastStr ? `Last played ${/^(Today|Yesterday|Last week)$/.test(lastStr) ? lastStr.toLowerCase() : lastStr}` : ''].filter(Boolean).join(' • ');
             const body = SafeDom.element(document, 'div', { className: 'continue-card-body' }, [
                 SafeDom.element(document, 'span', { className: 'continue-kicker', text: running ? '● Now playing' : 'Continue playing' }),
@@ -18074,7 +18295,18 @@
                 SafeDom.element(document, 'div', { className: 'continue-meta', text: meta }),
                 SafeDom.element(document, 'span', { className: 'continue-cta', text: `${running ? '🎮 Resume' : '▶ Play'} ${String(g.name || '').slice(0, 256)}` })
             ]);
-            el.replaceChildren(body);
+            const size = SafeDom.element(document, 'input', { className: 'continue-size' });
+            size.type = 'range'; size.min = '50'; size.max = '200'; size.step = '1';
+            size.title = 'Picture size (double-click to reset)';
+            size.setAttribute('aria-label', 'Picture size');
+            size.value = String(Math.round(continueCoverScale(g) * 100));
+            el.style.setProperty('--continue-art-scale', String(Number(size.value) / 100));
+            const keepToSlider = event => event.stopPropagation();
+            for (const type of ['click', 'mousedown', 'pointerdown', 'keydown', 'dblclick']) size.addEventListener(type, keepToSlider);
+            size.addEventListener('input', () => el.style.setProperty('--continue-art-scale', String(Number(size.value) / 100)));
+            size.addEventListener('change', () => saveContinueCoverScale(g, Number(size.value) / 100));
+            size.addEventListener('dblclick', () => { size.value = '100'; el.style.setProperty('--continue-art-scale', '1'); saveContinueCoverScale(g, 1); });
+            el.replaceChildren(body, size);
             el.onclick = () => openGamePage(bestIdx);
             el.onkeydown = (e) => { if (e.key === 'Enter' && e.target === el) openGamePage(bestIdx); };
         }
@@ -18183,7 +18415,7 @@
         }
 
         function renderSidebar() {
-            const d = dict[globalSettings.language || 'english'];
+            const d = dict.english;
             const sidebarImagePool = collectReusableImages(document.getElementById('mainSidebar'), 'img.sidebar-sub-icon');
             const buildFolder = (sectionId, label, iconText) => {
                 const wrapper = SafeDom.element(document, 'div');
@@ -18218,7 +18450,9 @@
                 core.push(buildFolder('UNPLAYED', d.unplayed || 'Never Played', '✦'));
             }
             document.getElementById('coreSectionsList').replaceChildren(...core);
-            const secsList = document.getElementById('customSectionsList'); secsList.replaceChildren();
+            const secsList = document.getElementById('customSectionsList');
+            pluginSidebarItems.forgetDetached(secsList);
+            secsList.replaceChildren();
             customSections.forEach(section => {
                 const wrapper = document.createElement('div');
 
@@ -18254,6 +18488,7 @@
                 wrapper.appendChild(content);
                 secsList.appendChild(wrapper);
             });
+            pluginSidebarItems.reattach(secsList);
             const container = document.getElementById('gameTagsContainer'); container.replaceChildren();
             customSections.forEach(section => {
                 // A chip per folder; Sail hides bare checkboxes, so the chip shows whether it's ticked.
@@ -18344,6 +18579,7 @@
                 updateLocalSetupPickerUi();
                 try {
                     if (!await imageLinkFieldReady('customBannerPath')) return;
+                    if (!await imageLinkFieldReady('customPortraitPath')) return;
                     let steamImageUrl = null; let steamHeroUrl = null; let searchSteamAppId = null;
 
                     // If Steam, use exact App ID. If Epic/GOG, try to search steam for metadata
@@ -18395,6 +18631,8 @@
                         steamImageUrl: steamImageUrl || (existingGame && String(existingGame.steamAppId || '') === String(nextSteamAppId || '') ? existingGame.steamImageUrl : null), steamHeroUrl: steamHeroUrl || (existingGame && String(existingGame.steamAppId || '') === String(nextSteamAppId || '') ? existingGame.steamHeroUrl : null),
                         customBannerPath: document.getElementById('customBannerPath').value || null,
                         customBanner: customBannerForSave(existingGame, document.getElementById('customBannerPath').value || null),
+                        customPortraitPath: document.getElementById('customPortraitPath').value || null,
+                        customPortrait: customPortraitForSave(existingGame, document.getElementById('customPortraitPath').value || null),
                         isRom: isRom,
                         shortcutIcon: document.getElementById('shortcutIconPath').value,
                         tags: Array.from(document.querySelectorAll('.game-tag-cb:checked')).map(cb => cb.value),
@@ -18415,6 +18653,7 @@
                     if (editingIndex === -1) myGames.push(gameData); else myGames[editingIndex] = gameData;
                     await flushLocalProfile();
                     if (gameData.customBannerPath && !gameData.customBanner) backfillPortableBanners();
+                    if (gameData.customPortraitPath && !gameData.customPortrait) backfillPortableBanners();
                     if (localAuthorityDraft !== authorityDraft || document.getElementById('addModal').classList.contains('closing')) return;
                     // Keep a new game's identity if local setup needs another try.
                     if (editingIndex === -1) editingIndex = myGames.findIndex(game => game.id === gameData.id);
@@ -18514,7 +18753,7 @@
             editingIndex = index; const game = myGames[index];
             localAuthorityDraft = { execution: false, save: false, tracking: false, companion: false, executableSelectionId: '', saveSelectionId: '', trackingSelectionId: '' };
             updateLocalSetupPickerUi();
-            document.getElementById('modalTitle').innerText = dict[globalSettings.language || 'english'].edit || "Edit Game";
+            document.getElementById('modalTitle').innerText = dict.english.edit || "Edit Game";
             if (typeof iconizeElement === 'function') iconizeElement(document.getElementById('modalTitle'));
             document.getElementById('gameName').value = game.name;
 
@@ -18537,6 +18776,7 @@
             } else {
                 document.getElementById('customBannerPath').value = game.customBannerPath || "";
             }
+            document.getElementById('customPortraitPath').value = game.customPortraitPath || "";
             document.getElementById('customInputsRow').style.display = 'block';
 
             document.getElementById('gamePath').value = game.localSetupStatus === 'active'
@@ -19604,66 +19844,172 @@
             button.disabled = !!disabled;
         }
 
-        document.getElementById('importSteamBtn').addEventListener('click', async () => {
-            const btn = document.getElementById('importSteamBtn');
-            setLocalImportButton(btn, '⏳', 'Scanning Steam Libraries...', true);
+        // Steam, Epic and GOG imports. "Auto-Import" adds everything the launcher reports;
+        // "Choose Games" scans first and adds only the games you tick.
+        const LOCAL_IMPORTS = {
+            steam: { name: 'Steam', icon: '🎮', channel: 'import-steam-games', button: 'importSteamBtn', pickButton: 'importSteamPickBtn',
+                all: 'Auto-Import Steam Games', scanning: 'Scanning Steam Libraries...', none: 'No Steam games found or Steam is not installed.', failed: 'Failed to import Steam games.' },
+            epic: { name: 'Epic', icon: '🕹️', channel: 'import-epic-games', button: 'importEpicBtn', pickButton: 'importEpicPickBtn',
+                all: 'Auto-Import Epic Games', scanning: 'Scanning Epic Games...', none: 'No Epic Games found or Epic Launcher is not installed.', failed: 'Failed to import Epic games.' },
+            gog: { name: 'GOG', icon: '🚀', channel: 'import-gog-games', button: 'importGogBtn', pickButton: 'importGogPickBtn',
+                all: 'Auto-Import GOG Games', scanning: 'Scanning GOG Games...', none: 'No GOG games found.', failed: 'Failed to import GOG games.' }
+        };
+
+        function localImportError(err, fallback) {
+            const message = String(err && err.message || '');
+            const unsupported = /SAIL_PLATFORM_UNSUPPORTED:\s*(.+)$/s.exec(message);
+            if (unsupported) return unsupported[1];
+            const expired = /This scan has expired\..*$/s.exec(message);
+            return expired ? expired[0] : fallback;
+        }
+
+        // Shows the new games, then says how it went.
+        async function reportLocalImport(source, result, { picked = false } = {}) {
+            const info = LOCAL_IMPORTS[source];
+            if (result && result.importedCount) {
+                applyLauncherSnapshot(result);
+                // Steam's install manifests can hold an internal name; show the store names before the summary.
+                if (source === 'steam') await refreshSteamStoreArt().catch(() => {});
+            }
+            if (picked && !(result && result.importedCount)) {
+                alert(`The picked ${info.name} game(s) are already in this library.`);
+            } else if (source === 'steam' && result && result.launchReady === false) {
+                const summary = !result.dataRootsFound ? 'No Steam data folder was found.'
+                    : !result.scannedCount ? 'No installed Steam games were found.'
+                    : !result.importedCount ? 'All discovered Steam games are already in this library.'
+                    : `Added ${result.importedCount} Steam game(s) to this library. They play through Steam, with the same saves as Steam.`;
+                const issues = Array.isArray(result.issues) && result.issues.length
+                    ? ` Some Steam metadata could not be read (${result.issueCount} issue(s)).` : '';
+                alert(summary + issues);
+            } else if (!result || !result.importedCount) {
+                alert(info.none);
+            } else {
+                alert(`Successfully imported ${result.importedCount} new ${info.name} game(s). Installed games are ready to launch.`);
+            }
+        }
+
+        async function importAllLocalGames(source) {
+            const info = LOCAL_IMPORTS[source];
+            const btn = document.getElementById(info.button);
+            setLocalImportButton(btn, '⏳', info.scanning, true);
             try {
-                const result = await ipcRenderer.invoke('import-steam-games');
-                if (result && result.launchReady === false) {
-                    if (result.importedCount) applyLauncherSnapshot(result);
-                    const summary = !result.dataRootsFound ? 'No Steam data folder was found.'
-                        : !result.scannedCount ? 'No installed Steam games were found.'
-                        : !result.importedCount ? 'All discovered Steam games are already in this library.'
-                        : `Added ${result.importedCount} Steam game(s) to this library. Steam launching is still being developed on Linux.`;
-                    const issues = Array.isArray(result.issues) && result.issues.length
-                        ? ` Some Steam metadata could not be read (${result.issueCount} issue(s)).` : '';
-                    alert(summary + issues);
-                } else if (!result || !result.importedCount) {
-                    alert("No Steam games found or Steam is not installed.");
-                } else {
-                    applyLauncherSnapshot(result);
-                    alert(`Successfully imported ${result.importedCount} new Steam game(s). Installed games are ready to launch.`);
-                }
+                await reportLocalImport(source, await ipcRenderer.invoke(info.channel));
             } catch (err) {
-                alert(/SAIL_PLATFORM_UNSUPPORTED/.test(String(err && err.message))
-                    ? err.message : "Failed to import Steam games.");
+                alert(localImportError(err, info.failed));
             }
-            setLocalImportButton(btn, '🎮', 'Auto-Import Steam Games', false);
-        });
+            setLocalImportButton(btn, info.icon, info.all, false);
+        }
 
-        document.getElementById('importEpicBtn').addEventListener('click', async () => {
-            const btn = document.getElementById('importEpicBtn');
-            setLocalImportButton(btn, '⏳', 'Scanning Epic Games...', true);
-            try {
-                const result = await ipcRenderer.invoke('import-epic-games');
-                if (!result || !result.importedCount) {
-                    alert("No Epic Games found or Epic Launcher is not installed.");
-                } else {
-                    applyLauncherSnapshot(result);
-                    alert(`Successfully imported ${result.importedCount} new Epic game(s). Installed games are ready to launch.`);
+        // Store names for the picker, so a game shows as it does on Steam rather than by its install
+        // manifest name. Gives up after a few seconds and keeps the scanned names.
+        async function steamStoreNamesFor(appIds) {
+            const names = new Map();
+            if (!steamMetadataAvailable()) return names;
+            const lookup = (async () => {
+                for (const batch of steamStoreArt.batches(appIds)) {
+                    for (const [id, info] of steamStoreArt.storeInfoMap(await remoteData.getSteamStoreItems(batch))) if (info.name) names.set(id, info.name);
                 }
-            } catch (e) {
-                alert("Failed to import Epic games.");
-            }
-            setLocalImportButton(btn, '🕹️', 'Auto-Import Epic Games', false);
-        });
+            })().catch(() => {});
+            await Promise.race([lookup, new Promise(resolve => setTimeout(resolve, 5000))]);
+            return names;
+        }
 
-        document.getElementById('importGogBtn').addEventListener('click', async () => {
-            const btn = document.getElementById('importGogBtn');
-            setLocalImportButton(btn, '⏳', 'Scanning GOG Games...', true);
+        async function pickLocalGames(source) {
+            const info = LOCAL_IMPORTS[source];
+            const btn = document.getElementById(info.pickButton);
+            const setPickButton = (label, disabled) => { btn.textContent = label; btn.disabled = disabled; };
+            setPickButton('Scanning...', true);
             try {
-                const result = await ipcRenderer.invoke('import-gog-games');
-                if (!result || !result.importedCount) {
-                    alert("No GOG games found.");
-                } else {
-                    applyLauncherSnapshot(result);
-                    alert(`Successfully imported ${result.importedCount} new GOG game(s). Installed games are ready to launch.`);
+                const scan = await ipcRenderer.invoke('import-scan-games', { source });
+                const games = Array.isArray(scan && scan.games) ? scan.games : [];
+                if (!games.length) {
+                    alert(source === 'steam' && scan && scan.launchReady === false && !scan.dataRootsFound ? 'No Steam data folder was found.' : info.none);
+                    return;
                 }
-            } catch (e) {
-                alert("Failed to import GOG games.");
+                const fresh = games.filter(game => !game.inLibrary);
+                if (!fresh.length) {
+                    alert(`All ${games.length} ${info.name} game(s) Sail found are already in this library.`);
+                    return;
+                }
+                const names = source === 'steam' ? await steamStoreNamesFor(games.map(game => game.steamAppId)) : new Map();
+                const items = games.map(game => ({
+                    value: game.key,
+                    label: names.get(String(game.steamAppId || '')) || game.name,
+                    detail: game.inLibrary ? 'Already in your library' : '',
+                    disabled: !!game.inLibrary
+                })).sort((a, b) => Number(a.disabled) - Number(b.disabled) || a.label.localeCompare(b.label));
+                const inLibrary = games.length - fresh.length;
+                const picked = await window.sailPickList(
+                    `Sail found ${games.length} installed ${info.name} game(s)${inLibrary ? `, ${inLibrary} already in your library` : ''}. Tick the ones to add.`,
+                    items,
+                    { title: `Choose ${info.name} games`, eyebrow: 'Import games', filterPlaceholder: 'Filter by name...',
+                        confirmText: count => (count === 1 ? 'Add 1 game' : `Add ${count} games`) });
+                if (!picked || !picked.length) return;
+                setPickButton('Adding...', true);
+                const result = await ipcRenderer.invoke('import-selected-games', { scanId: scan.scanId, keys: picked });
+                await reportLocalImport(source, result, { picked: true });
+            } catch (err) {
+                alert(localImportError(err, info.failed));
+            } finally {
+                setPickButton('Choose Games...', false);
             }
-            setLocalImportButton(btn, '🚀', 'Auto-Import GOG Games', false);
-        });
+        }
+
+        // Steam play data: Steam's play time and last-played date for games already in the library. 'add' adds
+        // Steam's time to Sail's (games played in both separately); 'replace' keeps the bigger one (games Sail
+        // starts through Steam, which Steam counts too).
+        async function importSteamPlayData(mode) {
+            const add = mode === 'add';
+            const btn = document.getElementById(add ? 'addSteamPlayTimeBtn' : 'importSteamPlayDataBtn');
+            const idleLabel = add ? 'Add Play Time...' : 'Replace Play Time...';
+            const setButton = (label, disabled) => { btn.textContent = label; btn.disabled = disabled; };
+            setButton('Reading Steam...', true);
+            try {
+                const scan = await ipcRenderer.invoke('steam-play-data-scan');
+                const games = Array.isArray(scan && scan.games) ? scan.games : [];
+                if (!scan || !scan.rootsFound) { await sailAlert('No Steam data folder was found.'); return; }
+                if (!games.length) { await sailAlert('Steam has no play time for the Steam games in this library. Import your Steam games first.'); return; }
+                // Add: only Steam time Sail hasn't counted yet. Replace: only when Steam has more than Sail.
+                const gain = game => Math.max(0, add ? game.steamPlaytime - (game.steamCounted || 0) : game.steamPlaytime - game.sailPlaytime);
+                const gains = game => gain(game) > 0 || game.steamLastPlayed > game.sailLastPlayed;
+                const detail = game => {
+                    const base = `Steam ${formatPlaytime(game.steamPlaytime)} · Sail ${formatPlaytime(game.sailPlaytime)}`;
+                    if (gain(game) > 0) return `${base} → ${formatPlaytime(add ? game.sailPlaytime + gain(game) : game.steamPlaytime)}`;
+                    if (!gains(game)) return `${base} · ${add && game.steamCounted ? "Steam's time is already added" : 'Sail is already up to date'}`;
+                    return `${base} · newer last-played date`;
+                };
+                const items = games.map(game => ({ value: game.key, label: game.name, detail: detail(game), checked: gains(game), disabled: !gains(game) }))
+                    .sort((a, b) => Number(a.disabled) - Number(b.disabled) || a.label.localeCompare(b.label));
+                if (!games.some(gains)) {
+                    await sailAlert(add ? `Steam's play time is already added for all ${games.length} game(s).` : `Sail already has as much play time as Steam for all ${games.length} game(s).`);
+                    return;
+                }
+                const picked = await window.sailPickList(add
+                    ? `Steam has play data for ${games.length} game(s) in this library. Steam's play time is added to Sail's, for games you played in Sail and in Steam separately. Steam time that was already added isn't added again.`
+                    : `Steam has play data for ${games.length} game(s) in this library. A picked game keeps the bigger play time, Sail's or Steam's, for games you play through Steam from Sail (Steam counts those too).`,
+                    items,
+                    { title: add ? "Add Steam's play time" : "Replace with Steam's play time", eyebrow: 'Steam', filterPlaceholder: 'Filter by name...',
+                        confirmText: count => (count === 1 ? 'Update 1 game' : `Update ${count} games`) });
+                if (!picked || !picked.length) return;
+                setButton(add ? 'Adding...' : 'Replacing...', true);
+                const result = await ipcRenderer.invoke('steam-play-data-import', { scanId: scan.scanId, keys: picked, mode: add ? 'add' : 'replace' });
+                if (result && result.updated) applyLauncherSnapshot(result);
+                await sailAlert(result && result.updated
+                    ? `Updated ${result.updated} game(s) with Steam's play data${result.playtimeAdded ? `, adding ${formatPlaytime(result.playtimeAdded)} of play time` : ''}.`
+                    : 'Nothing changed: Sail already had that play data.');
+            } catch (err) {
+                await sailAlert(localImportError(err, 'Failed to import Steam play data.'));
+            } finally {
+                setButton(idleLabel, false);
+            }
+        }
+        document.getElementById('addSteamPlayTimeBtn').addEventListener('click', () => importSteamPlayData('add'));
+        document.getElementById('importSteamPlayDataBtn').addEventListener('click', () => importSteamPlayData('replace'));
+
+        for (const source of Object.keys(LOCAL_IMPORTS)) {
+            document.getElementById(LOCAL_IMPORTS[source].button).addEventListener('click', () => importAllLocalGames(source));
+            document.getElementById(LOCAL_IMPORTS[source].pickButton).addEventListener('click', () => pickLocalGames(source));
+        }
         document.getElementById('saveBackupCountSelect').addEventListener('change', (e) => { globalSettings.saveBackupCount = parseInt(e.target.value); saveToMemory(); });
         document.getElementById('disableLocalSavesToggle').addEventListener('change', (e) => {
             globalSettings.disableLocalSaves = e.target.checked;
@@ -19810,7 +20156,7 @@
                 }
             }
             if (document.getElementById('gamePageView').style.display === 'block') closeGamePage('library'); else { renderSidebar(); renderGames(); }
-            document.getElementById('topTitle').innerText = sectionId === 'ALL' ? (dict[globalSettings.language || 'english'].allGames || 'All Games') : sectionId === 'FAVORITES' ? (dict[globalSettings.language || 'english'].favs || 'Favorites') : sectionId;
+            document.getElementById('topTitle').innerText = sectionId === 'ALL' ? (dict.english.allGames || 'All Games') : sectionId === 'FAVORITES' ? (dict.english.favs || 'Favorites') : sectionId;
             pushNavState();
         }
 
@@ -19900,7 +20246,7 @@
             delete expandedSidebarFolders[sectionId];
             if (currentFilterSectionId === sectionId) {
                 currentFilterSectionId = 'ALL';
-                document.getElementById('topTitle').innerText = dict[globalSettings.language || 'english'].allGames || 'All Games';
+                document.getElementById('topTitle').innerText = dict.english.allGames || 'All Games';
             }
             saveToMemory(); renderSidebar(); renderGames();
         }
@@ -20266,6 +20612,21 @@
             return `rgba(${r}, ${g}, ${b}, ${a})`;
         }
 
+        // Library card settings live as <body> classes; re-apply them from the settings so a theme change,
+        // a profile switch or settings arriving from the cloud never leaves stale (or missing) classes.
+        function applyLibraryCardClasses() {
+            const body = document.body;
+            body.classList.toggle('hide-stars', !!globalSettings.hideStars);
+            body.classList.toggle('full-tile-image', !!globalSettings.fullTileImage);
+            body.classList.toggle('vertical-cards', !!globalSettings.verticalCards);
+            body.classList.toggle('keep-list-covers', !!globalSettings.keepListCovers);
+            const tileSize = ['small', 'medium', 'large'].includes(globalSettings.tileSize) ? globalSettings.tileSize : 'medium';
+            body.classList.remove('tile-size-small', 'tile-size-medium', 'tile-size-large');
+            body.classList.add('tile-size-' + tileSize);
+            const tileSizeSelect = document.getElementById('tileSizeSelect');
+            if (tileSizeSelect) tileSizeSelect.value = tileSize;
+        }
+
         function applyTheme(themeId) {
             themeId = SafeDom.safeThemeId(themeId);
             const initThemeStyle = document.getElementById('initialCustomThemeStyles');
@@ -20273,15 +20634,10 @@
             const initFontStyle = document.getElementById('initialCustomFontStyles');
             if (initFontStyle) initFontStyle.remove();
 
-            let classesToKeep = [];
-            if (document.body.classList.contains('big-picture-mode')) classesToKeep.push('big-picture-mode');
-            if (document.body.classList.contains('hide-cursor')) classesToKeep.push('hide-cursor');
-            if (document.body.classList.contains('legacy-settings')) classesToKeep.push('legacy-settings');
-            if (document.body.classList.contains('glassmorphic-mode')) classesToKeep.push('glassmorphic-mode');
-            if (document.body.classList.contains('transparent-settings-mode')) classesToKeep.push('transparent-settings-mode');
-            if (document.body.classList.contains('dedicated-settings-page')) classesToKeep.push('dedicated-settings-page');
-            if (document.body.classList.contains('disable-translucency')) classesToKeep.push('disable-translucency');
-            if (document.body.classList.contains('force-translucency')) classesToKeep.push('force-translucency');
+            // Swap only the theme classes. Everything else on <body> (tile size, vertical cards, split view,
+            // big picture...) is a setting or a live state, and dropping it here shrank the cards back to
+            // medium whenever settings were re-applied after startup.
+            let classesToKeep = [...document.body.classList].filter(name => !name.startsWith('theme-'));
 
             let appliedDropdownAccentStyle = globalSettings.dropdownAccentStyle || 'filled';
             if (themeId && themeId.startsWith('theme-custom-')) {
@@ -20341,6 +20697,7 @@
                 applyUiAccent();
             }
 
+            applyLibraryCardClasses();
             document.body.classList.toggle('dropdown-accent-outline', appliedDropdownAccentStyle === 'outline');
             { const dropdownStyleSelect = document.getElementById('dropdownAccentStyleSelect'); if (dropdownStyleSelect) dropdownStyleSelect.value = appliedDropdownAccentStyle; }
 
@@ -20646,6 +21003,8 @@
         document.getElementById('browseShortcutIconBtn').addEventListener('click', async () => { const p = await ipcRenderer.invoke('dialog-select-icon'); if (p) document.getElementById('shortcutIconPath').value = p; });
         document.getElementById('browseBannerBtn').addEventListener('click', async () => { const p = await ipcRenderer.invoke('dialog-select-image'); if (p) document.getElementById('customBannerPath').value = p; });
         watchImageLinkField('customBannerPath', 'browseBannerBtn');
+        document.getElementById('browsePortraitBtn').addEventListener('click', async () => { const p = await ipcRenderer.invoke('dialog-select-image'); if (p) document.getElementById('customPortraitPath').value = p; });
+        watchImageLinkField('customPortraitPath', 'browsePortraitBtn');
         document.getElementById('browseLocalBtn').addEventListener('click', async () => {
             if (globalSettings.enableSaveDetection && !saveDetectionOverridden) {
                 runAutoSaveDetection();
@@ -26447,16 +26806,65 @@
             margin-bottom: 24px;
             cursor: pointer;
             background-color: color-mix(in srgb, var(--card-bg) 84%, #000);
-            background-repeat: no-repeat, no-repeat !important;
-            background-size: 100% 100%, cover !important;
-            background-position: left top, right center !important;
-            background-origin: border-box, border-box !important;
-            background-clip: border-box, border-box !important;
+            background-image: none !important;
+            isolation: isolate;
             border: 1px solid color-mix(in srgb, var(--text-color) 16%, transparent);
             box-shadow: 0 24px 60px -18px rgba(0, 0, 0, 0.7);
             box-sizing: border-box;
             transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.3s ease;
         }
+        /* The banner is much wider than any cover (about 6:1), so the whole picture is shown at the banner's height on
+           the right, fading into a blurred, darkened copy of it that fills the rest and sits behind the text. */
+        .continue-card::before,
+        .continue-card::after {
+            content: "";
+            position: absolute;
+            pointer-events: none;
+            background-image: var(--continue-cover, none);
+            background-repeat: no-repeat;
+        }
+        .continue-card::before {
+            inset: -48px;
+            z-index: -2;
+            background-image: linear-gradient(100deg, rgba(6,6,10,0.85) 22%, rgba(6,6,10,0.35) 60%, transparent), var(--continue-cover, none);
+            background-size: 100% 100%, cover;
+            background-position: left top, center;
+            filter: blur(36px) saturate(1.2) brightness(0.6);
+        }
+        .continue-card::after {
+            top: 0;
+            right: 0;
+            bottom: 0;
+            max-width: 100%;
+            aspect-ratio: var(--continue-art-ratio, 16 / 9);
+            z-index: -1;
+            background-size: cover;
+            background-position: center;
+            -webkit-mask-image: linear-gradient(to right, transparent, #000 38%);
+            mask-image: linear-gradient(to right, transparent, #000 38%);
+            transform: scale(var(--continue-art-scale, 1));
+            transform-origin: right center;
+        }
+        /* The little picture-size slider: shows on hover, kept per game on this PC. */
+        .continue-size {
+            position: absolute;
+            right: 14px;
+            bottom: 12px;
+            z-index: 2;
+            width: 92px;
+            height: 14px;
+            margin: 0;
+            accent-color: var(--accent);
+            cursor: ew-resize;
+            opacity: 0;
+            transition: opacity 0.2s ease;
+        }
+        .continue-card:hover .continue-size,
+        .continue-size:focus-visible {
+            opacity: 0.85;
+        }
+        /* A custom cover's people and titles are usually near the top: crop from there, not the middle. */
+        .card-banner:not([src*="steamstatic.com"]) { object-position: center 20% !important; }
         .continue-card:hover {
             transform: translateY(-2px);
             box-shadow: 0 28px 64px -18px rgba(0, 0, 0, 0.8),

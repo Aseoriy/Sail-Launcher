@@ -7,6 +7,43 @@ const { fileIdentity, identityMatches } = require('../../security/capabilityStor
 const { validateWindowsExecutable } = require('./executable');
 const wine = require('./wine');
 
+// A Steam game started outside Steam still needs its own app ID: with umu's generic "umu-default" the game runs as
+// SteamAppId=default, so the Steam API inside it cannot match the game and stats, DLC, cloud saves or menus that
+// depend on them can fail. umu turns "umu-<appid>" into SteamAppId/SteamGameId. Only the game itself gets it, and only
+// when the approved executable lives inside that app's Steam install folder.
+function umuGameId(activity, steamApp, executable) {
+    if (activity !== 'game' || !steamApp || typeof steamApp !== 'object' || !/^[1-9]\d{0,9}$/.test(String(steamApp.appId || ''))
+        || typeof steamApp.folder !== 'string' || !path.isAbsolute(steamApp.folder)) return 'umu-default';
+    let folder;
+    try { folder = fs.realpathSync(steamApp.folder); } catch (_) { return 'umu-default'; }
+    return executable !== folder && native.withinRoot(executable, folder) ? `umu-${steamApp.appId}` : 'umu-default';
+}
+
+// Discord recognises a Steam game from its path, the way Steam runs it (Z:\home\...\steamapps\common\...). Under umu,
+// GE-Proton maps the home folder to X:, so the same game shows up as X:\.steam\... and Discord only sees an unknown
+// program. For a game from a Steam library, X: points at an empty folder instead: GE-Proton keeps a drive that already
+// points somewhere else, Wine then names the game by Z: like Steam does, and Z: still reaches every file. A drive the
+// user pointed somewhere else is left alone. Never blocks a launch.
+function keepSteamGamePath(prefix, executable, home = process.env.HOME || require('node:os').homedir()) {
+    try {
+        const dosdevices = path.join(prefix, 'pfx', 'dosdevices');
+        if (!home || !path.isAbsolute(home) || !fs.lstatSync(dosdevices).isDirectory()) return false;
+        const realHome = fs.realpathSync(home);
+        if (!native.withinRoot(executable, realHome)) return false;
+        const link = path.join(dosdevices, 'x:');
+        let current = null;
+        try { current = fs.readlinkSync(link); }
+        catch (error) { if (error.code !== 'ENOENT') return false; }
+        if (current !== null && path.resolve(dosdevices, current) !== path.resolve(home) && path.resolve(dosdevices, current) !== realHome) return false;
+        const empty = path.join(prefix, 'sail-empty-drive');
+        privateDirectory(empty, true);
+        const temporary = path.join(dosdevices, `.x-${crypto.randomUUID()}`);
+        fs.symlinkSync(empty, temporary);
+        try { fs.renameSync(temporary, link); } catch (error) { fs.rmSync(temporary, { force: true }); throw error; }
+        return true;
+    } catch (_) { return false; }
+}
+
 const LAUNCH_PENDING_REASON = 'Windows game launching is unavailable without compatible UMU, Proton and Windows image tracking.';
 // Experimental direct-game path: validated owned PE image activity, not
 // graphics or compatibility certification. The installed helper must opt in.
@@ -227,7 +264,7 @@ class ProtonManager {
         privateDirectory(this.root); privateDirectory(path.dirname(prefix)); privateDirectory(prefix);
         return prefix;
     }
-    plan({ scope, details, activity, installation = null }) {
+    plan({ scope, details, activity, installation = null, steamApp = null }) {
         if (!['preparation', 'game', 'installation'].includes(activity)) throw Error('Invalid Proton activity.');
         native.assertNativeOptions(details);
         if (!wine.windowsBackend(details.linuxRuntime?.backend)) throw Error('An approved Windows game setup is required.');
@@ -248,10 +285,12 @@ class ProtonManager {
         const prefixIdentity = fileIdentity(prefix, 'directory');
         if (backend === 'proton-umu' && !initializer && fs.readdirSync(launches).length >= 256) throw Error('Proton launch records need cleanup before another launch.');
         const config = path.join(launches, crypto.randomUUID() + '.toml');
+        const gameId = backend === 'proton-umu' ? umuGameId(activity, steamApp, target.realPath) : 'umu-default';
+        if (gameId !== 'umu-default') keepSteamGamePath(prefix, target.realPath);
         // Absolute version paths pin the selected runner; codenames that download
         // or remove versions automatically are never emitted here.
         const text = backend === 'proton-umu' ? '[umu]\n' + ['prefix = ' + tomlString(prefix), 'proton = ' + tomlString(runtime.protonRoot),
-            'game_id = "umu-default"', 'store = "none"', 'exe = ' + tomlString(step ? step.executable.realPath : target.realPath),
+            'game_id = ' + tomlString(gameId), 'store = "none"', 'exe = ' + tomlString(step ? step.executable.realPath : target.realPath),
             'launch_args = [' + (step ? step.argv : argv).map(tomlString).join(', ') + ']'].join('\n') + '\n' : '';
         if (text && !initializer) save(config, text);
         const configIdentity = text && !initializer ? fileIdentity(config, 'file') : null;
@@ -278,7 +317,8 @@ class ProtonManager {
             };
             return { executablePath: runtime.umuPath, executableIdentity: runtime.umuIdentity,
                 workingDirectory: step ? step.cwd.realPath : cwd.realPath, workingDirectoryIdentity: step ? step.cwd : cwd,
-                umuEnvironment: { activity, prefix, proton: runtime.protonRoot, ...(dllOverrides && !step ? { dllOverrides } : {}) },
+                umuEnvironment: { activity, prefix, proton: runtime.protonRoot, ...(dllOverrides && !step ? { dllOverrides } : {}),
+                    ...(gameId !== 'umu-default' ? { gameId } : {}) },
                 ...(activity === 'game' ? { gameTracking: require('./tracking').validateGameTracking({ target, prefix, protonRoot: runtime.protonRoot }) } : {}),
                 argv: initializer ? [initializer.realPath, '--init'] : ['--config', config] };
         };
@@ -300,4 +340,4 @@ class ProtonManager {
         if (!UMU_LIFECYCLE_VERIFIED) throw native.nativeError('SAIL_PROTON_VALIDATION_PENDING', LAUNCH_PENDING_REASON);
     }
 }
-module.exports = { ProtonManager, LAUNCH_PENDING_REASON, PREPARATION_PENDING_REASON, scopeKey, privateDirectory, privateRead, save };
+module.exports = { ProtonManager, LAUNCH_PENDING_REASON, PREPARATION_PENDING_REASON, scopeKey, privateDirectory, privateRead, save, keepSteamGamePath };

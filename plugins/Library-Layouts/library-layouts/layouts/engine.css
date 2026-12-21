@@ -175,6 +175,10 @@ body.sl-layout.sl-portrait #gameGrid:not(.list-view) .game-card:hover .card-text
 body.sl-layout.sl-hero #gpBackBtn { display: none; }
 body.sl-layout.sl-hero .gp-header { position: relative; height: 340px; margin: 0 -40px; border-radius: 0 !important; overflow: hidden; background: var(--sl-art); }
 body.sl-layout.sl-hero .gp-banner { position: absolute; inset: 0; width: 100%; height: 100% !important; object-fit: cover; border-radius: 0 !important; }
+/* Steam's hero art is made for this strip. A cover you picked is usually 16:9, so the strip is taller for it (up to
+   about half of a 16:9 picture shows) and its upper part is kept, where faces usually are. */
+body.sl-layout.sl-hero .gp-header:has(> .gp-banner[src]:not([src=""]):not([src*="steamstatic.com"])) { height: clamp(340px, 27vw, 600px); }
+body.sl-layout.sl-hero .gp-banner:not([src*="steamstatic.com"]) { object-position: center 25%; }
 body.sl-layout.sl-hero .gp-header::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0, 0, 0, 0) 30%, color-mix(in srgb, var(--sl-bg) 72%, transparent) 78%, var(--sl-bg) 100%); pointer-events: none; }
 /* The title sits on the hero's own fade; Sail's full-width gradient panel behind it would show as a box. */
 body.sl-layout.sl-hero .gp-header-content { position: absolute; left: 40px; bottom: 24px; z-index: 2; width: auto; background: none; }

@@ -19,7 +19,7 @@ const LOCAL_EVENTS = new Set([
     'set-exit-behavior', 'set-devtools-setting', 'window-min',
     'window-fullscreen-toggle', 'window-set-fullscreen', 'window-close',
     'move-to-display-fullscreen', 'exit-sync-completed', 'exit-sync-failed',
-    'show-game-context', 'restart-app'
+    'show-game-context', 'restart-app', 'set-ui-language'
 ]);
 
 function createPlatformSupport({ platform = process.platform, arch = process.arch,
@@ -109,7 +109,7 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
         'compatibility-dismiss-setup', 'proton-launch-log', 'proton-installation-status', 'proton-prerequisites',
         'proton-run-installer', 'proton-installation-cancel', 'proton-check-online-prerequisites',
         'proton-install-online-prerequisites', 'proton-cancel-online-prerequisites', 'proton-first-launch-plan', 'proton-first-launch-begin',
-        'game-exe-icon', 'game-install-size']);
+        'game-exe-icon', 'game-install-size', 'authority-configure-steam', 'steam-play-stop']);
     const downloadHandles = new Set(['download-game', 'download-queue-load', 'download-queue-save', 'cancel-download', 'pick-download-folder', 'linux-download-import', 'linux-download-list', 'linux-download-adopt', 'linux-download-status', 'linux-download-configure', 'linux-download-open', 'linux-download-resume', 'linux-download-discard', 'get-download-quarantine-summary', 'clear-download-quarantine', 'open-download-quarantine', 'pause-download', 'open-folder-capability', 'uninstall-downloaded-game', 'debrid-validate',
         // Download settings: the built-in browser's ad blocking and the resolver/browser cache work on Linux too.
         'set-adblock', 'get-download-cache-size', 'clear-cache']);
@@ -140,7 +140,8 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
     const cloudSaveHandles = new Set(['cloud-zip-folder', 'cloud-extract-zip', 'cloud-create-download-transfer']);
     const cloudProviderHandles = new Set(['cloud-link-account', 'cloud-cancel-link', 'cloud-mediafire-login', 'cloud-unlink-account', 'cloud-get-status',
         'cloud-upload-save', 'cloud-list-versions', 'cloud-download-save']);
-    const discoveryHandles = new Set(['import-steam-games']);
+    // Scan-then-pick imports: the main process refuses Epic and GOG on Linux itself.
+    const discoveryHandles = new Set(['import-steam-games', 'import-scan-games', 'import-selected-games', 'steam-play-data-scan', 'steam-play-data-import']);
     const shortcutHandles = new Set(['create-shortcut']);
     const protocolHandles = new Set(['desktop-protocol-status', 'desktop-register-protocol']);
     const autostartHandles = new Set(['get-autostart', 'set-autostart']);
@@ -187,7 +188,7 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
             ipcMain.handle(channel, (event, ...args) => {
                 authorize(event, channel);
                 const steamMetadata = channel === 'remote-data' && support.features.steamMetadata?.available
-                    && ['steam.searchApps', 'steam.storeSearch', 'steam.appDetails'].includes(args[0]?.operation);
+                    && ['steam.searchApps', 'steam.storeSearch', 'steam.appDetails', 'steam.storeItems'].includes(args[0]?.operation);
                 const sourceMetadata = channel === 'remote-data' && support.features.downloads.available
                     && ['source.search', 'source.detail', 'source.fitgirlCovers'].includes(args[0]?.operation);
                 if (!allowed(channel) && !steamMetadata && !sourceMetadata) throw unsupportedError(channel, reason(channel));

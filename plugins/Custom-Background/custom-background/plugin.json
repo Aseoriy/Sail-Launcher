@@ -1,7 +1,7 @@
 {
     "id": "custom-background",
     "name": "Custom Background",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "author": "Aseoriy",
     "description": "Use any picture, GIF or video as Sail's background, from this PC or a link, with fit, crop, dimming, blur, color, text color and motion options. Can cover the whole window. Needs Sail 6.1.0 or newer.",
     "main": "index.js",

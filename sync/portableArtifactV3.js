@@ -112,7 +112,10 @@ const GAME_KEYS = new Set([
     'idlePlaytime', 'customBanner', 'playtimeSessionIds', 'steamImageUrl', 'steamHeroUrl', 'source',
     'sourceIdentifier', 'sourceTitle', 'sourceVersion', 'installedAt',
     'maintenanceHideInformationIssues', 'dependencyRequirements',
-    'configSyncEntries', 'achievementData'
+    'configSyncEntries', 'achievementData',
+    // customPortrait (a custom tall cover's small copy) is read since 6.1.1 and not written yet: 6.1.0 refuses a
+    // library that has it. A later release adds it to legacyGame, once 6.1.1 is what people run.
+    'customPortrait'
 ]);
 const SECTION_KEYS = new Set(['id', 'name', 'icon']);
 const CONFIG_ENTRY_KEYS = new Set([
@@ -412,6 +415,9 @@ function validateGame(value, path) {
     if (input.customBanner !== undefined && input.customBanner !== null) {
         // A small JPEG copy of a custom banner (ui/customBanner.js), so it shows on devices without the file.
         output.customBanner = stringValue(input.customBanner, `${path}.customBanner`, { min: 1, max: 32000, pattern: PORTABLE_BANNER });
+    }
+    if (input.customPortrait !== undefined && input.customPortrait !== null) {
+        output.customPortrait = stringValue(input.customPortrait, `${path}.customPortrait`, { min: 1, max: 32000, pattern: PORTABLE_BANNER });
     }
     if (input.idlePlaytime !== undefined) output.idlePlaytime = numberValue(input.idlePlaytime, `${path}.idlePlaytime`, { min: 0, max: 1000000000000 });
     if (input.installedAt !== undefined && input.installedAt !== null) output.installedAt = timestampValue(input.installedAt, `${path}.installedAt`);
@@ -771,7 +777,7 @@ function legacyGame(value, index, diagnostics, path) {
     trackUnknownKeys(value, path, new Set([
         ...GAME_KEYS, 'exePath', 'installFolder', 'localSave', 'driveSave', 'playDetectionPath',
         'companionApp', 'preLaunchScript', 'postLaunchScript', 'shortcutIcon',
-        'achievementSources', 'customBannerPath', 'iconData', 'emulatorPath', 'romPath',
+        'achievementSources', 'customBannerPath', 'customPortraitPath', 'iconData', 'emulatorPath', 'romPath',
         'romArgs', 'firmwarePath', 'runAsAdmin', 'launchArgs', 'highPriority',
         'saveScanDirectories', 'saveScanPending'
     ]), diagnostics, gameId);
@@ -816,6 +822,7 @@ function legacyGame(value, index, diagnostics, path) {
     if (Number.isFinite(idlePlaytime) && idlePlaytime > 0) candidate.idlePlaytime = Math.min(idlePlaytime, candidate.playtime);
     // A banner copy that is not a small image stays on the device instead of failing the whole game.
     if (typeof value.customBanner === 'string' && value.customBanner.length <= 32000 && PORTABLE_BANNER.test(value.customBanner)) candidate.customBanner = value.customBanner;
+    // customPortrait is not copied yet (see GAME_KEYS), so it stays in the device overlay on this PC.
     return safeLegacy(() => validateGame(candidate, path), diagnostics, path, gameId, null);
 }
 
