@@ -21,7 +21,7 @@
 
 ## About Sail Launcher
 
-Sail Launcher is a super cool game/app launcher that has a built in game downloader that scrapes popular sites like steamrip and fitgirl.
+Sail Launcher is a super cool game/app launcher that has a built in game downloader that scrapes popular game sites
 
 It keeps your library, playtime, achievements, saves, and mods in one place, and you can change pretty much how all of it looks. It works with Steam games, non-Steam games, emulators, ROMs, and any other program you want to launch.
 
