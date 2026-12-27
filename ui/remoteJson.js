@@ -60,10 +60,19 @@ function createRemoteDataClient(ipcRenderer) {
         async searchSteamStore(query) {
             return (await invoke({ operation: 'steam.storeSearch', query })).data;
         },
-        async searchDownloadSource(source, query, page) {
+        async searchDownloadSource(source, query, page, fullText) {
             const payload = { operation: 'source.search', source, query };
             if (page !== undefined) payload.page = page;
-            return invokeCoalesced(`source.search\n${source}\n${query}\n${page || 1}`, payload);
+            if (fullText) payload.fullText = true;
+            return invokeCoalesced(`source.search\n${source}\n${query}\n${page || 1}\n${!!fullText}`, payload);
+        },
+        // The newest games of one source.
+        async getLatestDownloads(source) {
+            return invokeCoalesced(`source.latest\n${source}`, { operation: 'source.latest', source });
+        },
+        // Looks up the site's address ahead of the first search. Nothing is sent to the site.
+        async prepareDownloadSource(source) {
+            await invokeCoalesced(`source.prepare\n${source}`, { operation: 'source.prepare', source });
         },
         async getFitGirlSearchCovers(query, page) {
             const payload = { operation: 'source.fitgirlCovers', query };

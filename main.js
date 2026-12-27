@@ -21,6 +21,7 @@ if (platformSupport.isolated && !require('./runtime/offlineNetwork').isInstalled
     console.error('Linux Milestone 1 uses private data: run npm run dev:linux with Node 22.23.2.');
     app.exit(1);
 }
+if (!platformSupport.isolated) require('./runtime/fastLookup').installFastLookup();
 const { exec, execFile, spawn } = require('child_process');
 const os = require('os');
 const path = require('path');
@@ -38,7 +39,6 @@ try {
 } catch (e) {
     console.error('Failed to configure 7zip-min path:', e);
 }
-const DiscordRPC = require('discord-rpc');
 const cloudSync = require('./cloudSync');
 const { registerMaintenanceIpc } = require('./maintenance/ipc');
 const { detectLudusaviSaveCandidates, loadLudusaviManifest } = require('./maintenance/ludusavi');
@@ -48,8 +48,12 @@ require('./maintenance/saveScanner').setExcludedRoots([app.getPath('userData')])
 const { nativeCommonSaveRoots, windowsCommonSaveRoots, windowsSaveEnvironments, xdgFolders } = require('./runtime/linuxSaveLocations');
 const { registerAccountIpc } = require('./accounts/ipc');
 const { registerAchievementIpc } = require('./achievements/ipc');
-const { findSteamRoot, resolveInstalledSteamApp } = require('./achievements/achievementDiscovery');
+const { batchCommand, startProgram, startElevated, raisePriority, gpuName } = require('./runtime/windowsLaunch');
+const { findSteamRoot, prepareSteamRoot, resolveInstalledSteamApp } = require('./achievements/achievementDiscovery');
+prepareSteamRoot();
 const { discoverSteamLibraries, steamAppInstallFolder } = require('./runtime/steamDiscovery');
+const { readSteamLibraryRows } = require('./runtime/windowsSteamLibraries');
+const { createFullscreenGameYield } = require('./runtime/fullscreenGameYield');
 const { IMPORT_SOURCES, createImportScanRegistry } = require('./runtime/gameImportScans');
 const { createLinuxGameShortcut } = require('./runtime/linuxDesktopShortcut');
 const { exeIcon } = require('./runtime/exeIcon');
@@ -65,7 +69,7 @@ const { DownloadJobDirectoryRegistry } = require('./runtime/downloadJobCleanup')
 const { registerDownloadCancellationIpc } = require('./runtime/downloadIpc');
 const { Aria2DaemonPool, ARIA2_EXE_SHA256, ARIA2_ZIP_SHA256, runDownload: runAria2RpcDownload } = require('./runtime/aria2Rpc');
 const { DownloadQueueStore } = require('./runtime/downloadQueueStore');
-const { checkArchivesBeforeExtract, ensureFreeSpace } = require('./runtime/downloadPreflight');
+const { checkArchivesBeforeExtract, ensureFreeSpace, freeBytes } = require('./runtime/downloadPreflight');
 const { BrowserDownloadIntentRegistry, createBrowserWillDownloadHandler, createPrepareBrowserDownloadHandler } = require('./runtime/browserDownloadIntents');
 const {
     ManagedVerificationCoordinator,
@@ -164,12 +168,16 @@ if (args.includes('--sail-ui-probe')) {
     app.commandLine.appendSwitch('use-gl', 'angle');
     app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 }
+// NVIDIA's Linux driver takes 20 to 25 ms for each small program the graphics card needs to draw something new, and
+// they are not kept between starts: the first visits to pages stood still for up to 0.15 s. Pages are drawn by the
+// processor there instead, on its own threads; the graphics card still moves and blends them.
+if (process.platform === 'linux' && fs.existsSync('/proc/driver/nvidia/version')) app.commandLine.appendSwitch('disable-gpu-rasterization');
 // Chosen before the app is ready; see runtime/passwordStore.js for why a desktop Chromium does not know needs it.
 { const passwordStore = require('./runtime/passwordStore').choosePasswordStore({ desktop: process.env.XDG_CURRENT_DESKTOP, argv: args }); if (passwordStore) app.commandLine.appendSwitch('password-store', passwordStore); }
 const desktopActivation = require('./runtime/desktopActivation').createDesktopActivation({
     initialArguments: args, getWindow: () => mainWindow,
     // Opening Sail while it is still saving to close (the window is hidden then) cancels the close.
-    onShow: () => exitCoordinator.abandon()
+    onShow: () => exitCoordinator.abandon() || windowLeave.cancel()
 });
 
 const protocolActivation = require('./runtime/protocolActivation').createProtocolActivation({
@@ -210,20 +218,26 @@ let trayAvailable = false;
 
 let exitWhenClosedSetting = false;
 let devToolsEnabled = false;
+const windowLeave = require('./runtime/windowLeave').createWindowLeave();
 const exitCoordinator = require('./runtime/exitCoordinator').createExitCoordinator({
     // Saving before exit includes uploading the library to the cloud, which can take well over 5 seconds on an
-    // ordinary connection; that cancelled every close. Allow 30 seconds, and hide the window while it saves so closing
-    // feels immediate. If saving fails or runs out of time, cancel() shows the window again with the reason.
+    // ordinary connection; that cancelled every close. Allow 30 seconds. The page shows its closing screen for a
+    // moment and then the window is hidden, even if saving takes longer. If saving fails or runs out of time,
+    // cancel() shows the window again with the reason.
     timeoutMs: 30000,
     request: id => {
-        mainWindow.webContents.send('exit-sync-request', id);
-        if (process.platform !== 'linux' && typeof mainWindow.hide === 'function') mainWindow.hide();
+        const announce = token => mainWindow.webContents.send('exit-sync-request', id,
+            { closingScreen: windowLeave.onScreen(mainWindow), restart: relaunchAfterSave, token });
+        // On Linux the window is not hidden; the closing screen stays until Sail has quit.
+        if (process.platform === 'linux') announce(0);
+        else windowLeave.start(mainWindow, 4500, announce);
     },
     cancel: (id, message) => {
         isQuitting = false;
         exitSynced = false;
         relaunchAfterSave = false;
         acknowledgedUnknownSessions.clear();
+        windowLeave.cancel();
         if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('exit-sync-cancelled', id, message);
             mainWindow.show();
@@ -311,6 +325,7 @@ function sendRuntimeSessionEnded(event) {
     setImmediate(() => refreshDiscordPresence().catch(() => {}));
     for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.webContents.send('runtime-session-ended', event);
+        fullscreenControllers.get(win)?.gameYield.gameEnded(event.gameId);
     }
 }
 
@@ -477,6 +492,13 @@ function deferQuitForRuntimeWork() {
     return true;
 }
 
+function hideToTray(win) {
+    if (!win) return;
+    if (platformSupport.isolated) win.minimize();
+    else if (process.platform === 'linux') win.hide();
+    else windowLeave.start(win, 900, token => { if (token) win.webContents.send('window-leave', token); });
+}
+
 function requestApplicationQuit() {
     if (deferQuitForRuntimeWork()) return false;
     isQuitting = true;
@@ -583,7 +605,7 @@ let rpcEnabled = true;
 let rpcRetryInterval = null;
 
 const discordGamePresence = require('./runtime/discordGamePresence');
-const discordGameClient = discordGamePresence.createGameClientPresence({ createClient: () => new DiscordRPC.Client({ transport: 'ipc' }),
+const discordGameClient = discordGamePresence.createGameClientPresence({ createClient: () => new (require('discord-rpc').Client)({ transport: 'ipc' }),
     log: message => console.log(message), onLost: () => discordGameLost() });
 let discordGameLookup = null;
 let discordGameDrops = { key: '', count: 0 };
@@ -726,7 +748,7 @@ function connectRPC() {
     }
     
     console.log("Attempting to connect to Discord RPC with Client ID:", clientId);
-    const tempRpc = new DiscordRPC.Client({ transport: 'ipc' });
+    const tempRpc = new (require('discord-rpc').Client)({ transport: 'ipc' });
 
     tempRpc.on('ready', () => {
         console.log("Discord RPC Connected Successfully! (ready event)");
@@ -985,7 +1007,7 @@ function createWindow() {
         // Fullscreen docks such as MyDockFinder can stay above an ordinary
         // Electron fullscreen window. Raise Sail only for the fullscreen
         // session so the desktop chrome hides and the exit control stays usable.
-        if (!win.isAlwaysOnTop()) {
+        if (gameYield.mayRaise() && !win.isAlwaysOnTop()) {
             restoreNormalWindowLevelAfterFullscreen = true;
             win.setAlwaysOnTop(true, 'screen-saver');
         }
@@ -996,6 +1018,18 @@ function createWindow() {
             win.setAlwaysOnTop(false);
         }
     };
+    const gameYield = createFullscreenGameYield({
+        isFullscreen: () => !win.isDestroyed() && isWindowFullscreen(win),
+        isFocused: () => !win.isDestroyed() && win.isFocused(),
+        raise: raiseFullscreenWindowLevel,
+        lower: () => { if (!win.isDestroyed()) restoreNormalWindowLevel(); },
+        minimize: () => win.minimize(),
+        comeBack: () => { if (win.isMinimized()) win.restore(); win.show(); win.focus(); raiseFullscreenWindowLevel(); },
+        // A Linux compositor may not let Sail come back by itself after being minimized.
+        canMinimize: process.platform === 'win32'
+    });
+    win.on('blur', () => gameYield.blurred());
+    win.on('focus', () => gameYield.focused());
     const setNativeFullscreen = active => {
         const enabled = active === true;
         if (enabled) rememberNormalWindowState();
@@ -1012,6 +1046,7 @@ function createWindow() {
     };
     fullscreenControllers.set(win, {
         setFullscreen: setNativeFullscreen,
+        gameYield,
         rememberNormalWindowState,
         beginDisplayTransfer: () => { fullscreenDisplayTransferPending = true; },
         finishDisplayTransfer: () => { fullscreenDisplayTransferPending = false; }
@@ -1288,7 +1323,7 @@ function createWindow() {
         // Sail's own close button minimizes. Minimizing here left the window in the taskbar looking stuck.
         if (!isQuitting && !exitWhenClosedSetting && process.platform !== 'linux' && (!platformSupport.isolated || trayAvailable)) {
             event.preventDefault();
-            if (platformSupport.isolated) win.minimize(); else win.hide();
+            hideToTray(win);
             return;
         }
 
@@ -1350,7 +1385,8 @@ ipcMain.handle('search-steam-workshop', async (e, payload) => {
     if (!/^\d{1,12}$/.test(appId) || String(game.steamAppId || '') !== appId) {
         throw new Error('Steam Workshop search does not match the active game.');
     }
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
+        const unreachable = () => reject(new Error('Steam could not be reached. Check your connection and try again.'));
         const https = require('https');
         const url = `https://steamcommunity.com/workshop/browse/?appid=${appId}&searchtext=${encodeURIComponent(query)}&browsesort=trend&section=readytouseitems&p=${page}`;
         
@@ -1362,6 +1398,8 @@ ipcMain.handle('search-steam-workshop', async (e, payload) => {
         };
         
         https.get(url, options, (res) => {
+            if (res.statusCode >= 400) { res.resume(); unreachable(); return; }
+            res.on('error', unreachable);
             const chunks = [];
             let total = 0;
             res.on('data', (chunk) => {
@@ -1399,16 +1437,17 @@ ipcMain.handle('search-steam-workshop', async (e, payload) => {
                     resolve(items.slice(0, 60).map(item => ({
                         id: /^\d{1,20}$/.test(String(item.id || '')) ? String(item.id) : '',
                         previewUrl: String(item.previewUrl || '').slice(0, 4096),
-                        title: String(item.title || '').replace(/<[^>]*>/g, '').slice(0, 512)
+                        // Decode after the tags are gone, so a title that really contains "<b>" keeps it as text.
+                        title: DownloadSourceLogic.decodeHtmlEntities(String(item.title || '').replace(/<[^>]*>/g, '')).slice(0, 512)
                     })).filter(item => item.id));
                 } catch(e) {
                     console.error('Error decoding/parsing workshop search:', e);
-                    resolve([]);
+                    unreachable();
                 }
             });
         }).on('error', (err) => {
             console.error('HTTPS error searching workshop:', err);
-            resolve([]);
+            unreachable();
         });
     });
 });
@@ -2592,6 +2631,11 @@ function isWindowFullscreen(win) {
     return fullscreenStates.has(win) ? fullscreenStates.get(win) === true : win.isFullScreen();
 }
 
+// The controller only works in the active window, and Big Picture can open by itself when Sail starts.
+function activateForBigPicture(win) {
+    if (win.isVisible() && !win.isFocused()) win.focus();
+}
+
 ipcMain.on('window-min', (e) => BrowserWindow.fromWebContents(e.sender)?.minimize());
 ipcMain.on('window-fullscreen-toggle', (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
@@ -2599,16 +2643,20 @@ ipcMain.on('window-fullscreen-toggle', (e) => {
 });
 ipcMain.on('window-set-fullscreen', (e, enabled) => {
     const win = BrowserWindow.fromWebContents(e.sender);
-    if (win) setWindowFullscreen(win, enabled === true);
+    if (!win) return;
+    setWindowFullscreen(win, enabled === true);
+    if (enabled === true) activateForBigPicture(win);
 });
 ipcMain.on('window-close', (e, exitWhenClosed) => {
     if (exitWhenClosed || ((process.platform === 'linux' || platformSupport.isolated) && !trayAvailable)) requestApplicationQuit();
     else {
         // Hide to the tray like on Windows; minimizing left Sail in the Linux taskbar as if the X did nothing.
         // The tray icon, or opening Sail again from the app menu, brings the window back.
-        const win = BrowserWindow.fromWebContents(e.sender);
-        if (platformSupport.isolated) win?.minimize(); else win?.hide();
+        hideToTray(BrowserWindow.fromWebContents(e.sender));
     }
+});
+ipcMain.on('window-leave-finished', (_event, token) => {
+    windowLeave.finish(token);
 });
 
 ipcMain.on('exit-sync-failed', (_event, id, message) => {
@@ -2637,6 +2685,7 @@ ipcMain.on('move-to-display-fullscreen', (e, displayId) => {
         if (controller) controller.finishDisplayTransfer();
         if (display) win.setBounds(display.bounds);
         setWindowFullscreen(win, true);
+        activateForBigPicture(win);
     };
     if (isWindowFullscreen(win)) {
         if (controller) controller.beginDisplayTransfer();
@@ -2768,6 +2817,29 @@ ipcMain.handle('game-exe-icon', async (e, payload) => {
     } catch (_) {
         return '';
     }
+});
+// Where a game's files are, for plugins that install mods into it. A Steam game's own folder when Steam has it here and
+// the program Sail starts (if one is set) is inside it; otherwise the folder of that program.
+ipcMain.handle('game-mod-folder', async (e, payload) => {
+    const input = exactGateAPayload(payload, ['gameId', 'capabilityId', 'expectedRevision'], 'Find game folder');
+    const game = gateAProfileStore().activeGameMetadata(input.gameId);
+    let executable = '';
+    if (input.capabilityId) {
+        // Only a look: several of these may run at once, and none may use up the permission to start the game.
+        const resolved = gateAProfileStore().validateExecutionCapability({
+            capabilityId: input.capabilityId,
+            expectedRevision: input.expectedRevision,
+            gameId: input.gameId,
+            operation: 'reveal'
+        });
+        executable = String(resolved.details.executablePath || '');
+    }
+    const appId = String(game.steamAppId || '');
+    let folder = '';
+    if (/^\d{1,12}$/.test(appId)) folder = await steamAppInstallFolder(appId).catch(() => null) || '';
+    const inside = folder && executable && !path.relative(folder, executable).startsWith('..') && !path.isAbsolute(path.relative(folder, executable));
+    if (executable && !inside) folder = path.dirname(executable);
+    return { folder: folder && fs.existsSync(folder) ? folder : '', executable, downloads: app.getPath('downloads') };
 });
 ipcMain.handle('open-folder-capability', async (e, payload) => {
     const input = exactGateAPayload(payload, ['gameId', 'capabilityId', 'expectedRevision'], 'Open local folder');
@@ -3084,7 +3156,8 @@ function runScript(scriptPath, wait = true) {
             if (ext === '.ps1') {
                 child = spawn('powershell.exe', ['-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath], { windowsHide: true, detached: !wait });
             } else if (ext === '.bat' || ext === '.cmd') {
-                child = spawn('cmd.exe', ['/c', `"${scriptPath}"`], { windowsHide: true, detached: !wait });
+                const command = batchCommand(scriptPath);
+                child = spawn(command.file, command.args, { windowsHide: true, detached: !wait, cwd: path.dirname(scriptPath), ...command.options });
             } else {
                 child = spawn(scriptPath, [], { windowsHide: true, detached: !wait });
             }
@@ -3093,6 +3166,7 @@ function runScript(scriptPath, wait = true) {
                 child.on('close', resolve);
                 child.on('error', resolve);
             } else {
+                child.on('error', error => console.warn('Launch script could not start:', error.message));
                 child.unref();
                 resolve();
             }
@@ -3123,6 +3197,18 @@ function exactGateAPayload(value, allowed, label) {
 }
 
 ipcMain.handle('launch-game', async (e, payload) => {
+    const gameYield = fullscreenControllers.get(BrowserWindow.fromWebContents(e.sender))?.gameYield;
+    gameYield?.gameLaunching();
+    let result = null;
+    try {
+        result = await launchGame(e, payload);
+        return result;
+    } finally {
+        if (result && !result.setupRequired) gameYield?.gameLaunched(payload.gameId, !result.untrackable); else gameYield?.launchCancelled();
+    }
+});
+
+async function launchGame(e, payload) {
     const input = exactGateAPayload(payload, [
         'capabilityId', 'expectedRevision', 'gameId',
         'needsSaveSync', 'needsGameConfigSync'
@@ -3212,13 +3298,14 @@ ipcMain.handle('launch-game', async (e, payload) => {
         try {
             if (beforeCompanion.companionPath.toLowerCase().endsWith('.exe')) {
                 const comp = spawn(beforeCompanion.companionPath, [], { cwd: path.dirname(beforeCompanion.companionPath), detached: true, stdio: 'ignore' });
+                comp.on('error', error => console.log('Companion launch failed', error.message));
                 comp.unref();
             } else { shell.openPath(beforeCompanion.companionPath); }
         } catch (err) { console.log("Companion launch failed", err); }
     }
     const launchDetails = phaseAuthority.resolve('launch');
 
-    return new Promise(async (resolve, reject) => {
+    return (async () => {
         const launchExePath = launchDetails.executablePath;
         const launchSteamAppId = launchDetails.steamAppId;
         const launchWorkingDirectory = launchDetails.workingDirectory;
@@ -3227,42 +3314,34 @@ ipcMain.handle('launch-game', async (e, payload) => {
         const launchExt = launchExePath ? path.extname(launchExePath).toLowerCase() : '';
         const launchExeName = launchExePath ? path.basename(launchExePath).toLowerCase() : 'steam.exe';
         if (launchSteamAppId && !launchExePath) {
-            try {
-                await shell.openExternal(`steam://run/${launchSteamAppId}`);
-                const session = launchPlayDetectionPath ? startTrackedSession(null) : null;
-                resolve({ pid: null, exeName: 'steam.exe', runAsAdmin: false, untrackable: !launchPlayDetectionPath, sessionId: session && session.sessionId, startedAt: session && session.startedAt });
-            } catch (error) {
-                reject(error);
-            }
-            return;
+            await shell.openExternal(`steam://run/${launchSteamAppId}`);
+            const session = launchPlayDetectionPath ? startTrackedSession(null) : null;
+            return { pid: null, exeName: 'steam.exe', runAsAdmin: false, untrackable: !launchPlayDetectionPath, sessionId: session && session.sessionId, startedAt: session && session.startedAt };
         }
-        if (launchDetails.runAsAdmin) {
-            const env = {
-                ...process.env,
-                SAIL_APPROVED_EXECUTABLE: launchExePath,
-                SAIL_APPROVED_WORKING_DIRECTORY: launchWorkingDirectory,
-                SAIL_APPROVED_ARGV_JSON: JSON.stringify(launchArgv)
-            };
-            const command = [
-                "$approvedExe = [Environment]::GetEnvironmentVariable('SAIL_APPROVED_EXECUTABLE')",
-                "$approvedCwd = [Environment]::GetEnvironmentVariable('SAIL_APPROVED_WORKING_DIRECTORY')",
-                "$approvedArgv = @((ConvertFrom-Json ([Environment]::GetEnvironmentVariable('SAIL_APPROVED_ARGV_JSON'))))",
-                'Start-Process -FilePath $approvedExe -ArgumentList $approvedArgv -WorkingDirectory $approvedCwd -Verb RunAs'
-            ].join('; ');
-            spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { windowsHide: true, env });
+        const launchAsAdmin = async () => {
+            await startElevated({ executablePath: launchExePath, workingDirectory: launchWorkingDirectory, argv: launchArgv });
             const trackable = launchExt === '.exe' || !!launchPlayDetectionPath;
             const session = trackable ? startTrackedSession(null) : null;
-            resolve({ pid: null, exeName: launchExeName, runAsAdmin: true, untrackable: !trackable, sessionId: session && session.sessionId, startedAt: session && session.startedAt });
-        } else if ((launchExt === '.lnk' || launchExt === '.bat' || launchExt === '.cmd') && launchArgv.length === 0) {
-            await shell.openPath(launchExePath);
+            return { pid: null, exeName: launchExeName, runAsAdmin: true, untrackable: !trackable, sessionId: session && session.sessionId, startedAt: session && session.startedAt };
+        };
+        if (launchDetails.runAsAdmin) {
+            return launchAsAdmin();
+        } else if (launchExt === '.lnk' || ((launchExt === '.bat' || launchExt === '.cmd') && launchArgv.length === 0)) {
+            const openError = await shell.openPath(launchExePath);
+            if (openError) throw new Error(openError);
             const session = launchPlayDetectionPath ? startTrackedSession(null) : null;
-            resolve({ pid: null, exeName: launchExeName, runAsAdmin: false, untrackable: !launchPlayDetectionPath, sessionId: session && session.sessionId, startedAt: session && session.startedAt });
+            return { pid: null, exeName: launchExeName, runAsAdmin: false, untrackable: !launchPlayDetectionPath, sessionId: session && session.sessionId, startedAt: session && session.startedAt };
         } else {
-            const gameProcess = spawn(launchExePath, launchArgv, { cwd: launchWorkingDirectory, stdio: 'ignore' });
-
-            if (launchDetails.highPriority && gameProcess.pid) {
-                exec(`wmic process where processid=${gameProcess.pid} CALL setpriority 128`, () => { });
+            let gameProcess;
+            try {
+                gameProcess = await startProgram(launchExePath, launchArgv, { cwd: launchWorkingDirectory, stdio: 'ignore' });
+            } catch (error) {
+                // Some games only start as administrator. Windows then asks, as it does when they are opened by hand.
+                if (error.code === 'EACCES') return launchAsAdmin();
+                throw error;
             }
+            gameProcess.on('error', error => console.error('Game process error:', error.message));
+            if (launchDetails.highPriority) raisePriority(gameProcess.pid);
 
             const session = startTrackedSession(gameProcess.pid);
             gameProcess.on('close', () => {
@@ -3283,10 +3362,10 @@ ipcMain.handle('launch-game', async (e, payload) => {
                 }
                 if (!e.sender.isDestroyed()) e.sender.send('game-closed', gameProcess.pid);
             });
-            resolve({ pid: gameProcess.pid, exeName: exeName, runAsAdmin: false, sessionId: session && session.sessionId, startedAt: session && session.startedAt });
+            return { pid: gameProcess.pid, exeName: exeName, runAsAdmin: false, sessionId: session && session.sessionId, startedAt: session && session.startedAt };
         }
-    });
-});
+    })();
+}
 
 ipcMain.handle('proton-prepare-environment', async (_event, payload) => {
     const input = exactGateAPayload(payload, ['capabilityId', 'expectedRevision', 'gameId'], 'Windows environment preparation');
@@ -3338,18 +3417,14 @@ ipcMain.handle('get-system-specs', async () => {
             ram: Math.round(os.totalmem() / 1024 ** 3), gpu: 'Unavailable in Linux boot preview',
             resolution: `${display.size.width}x${display.size.height}` };
     }
-    return new Promise((resolve) => {
-        exec('wmic path win32_VideoController get name', (err, stdout) => {
-            let gpuName = "Unknown GPU";
-            if (!err && stdout) { const lines = stdout.split('\n'); if (lines.length > 1) gpuName = lines[1].trim(); }
-            const display = screen.getPrimaryDisplay();
-            resolve({
-                os: `${os.type()} ${os.release()}`, cpu: os.cpus()[0].model,
-                ram: Math.round(os.totalmem() / 1024 / 1024 / 1024), gpu: gpuName,
-                resolution: `${Math.round(display.size.width * display.scaleFactor)}x${Math.round(display.size.height * display.scaleFactor)}`
-            });
-        });
-    });
+    let gpu = 'Unknown GPU';
+    try { gpu = gpuName(await app.getGPUInfo('complete')); } catch (_) { /* The other details are still useful. */ }
+    const display = screen.getPrimaryDisplay();
+    return {
+        os: `${os.type()} ${os.release()}`, cpu: os.cpus()[0].model,
+        ram: Math.round(os.totalmem() / 1024 / 1024 / 1024), gpu,
+        resolution: `${Math.round(display.size.width * display.scaleFactor)}x${Math.round(display.size.height * display.scaleFactor)}`
+    };
 });
 
 // --- SAIL HUB: Custom Protocol Handler ---
@@ -7295,7 +7370,94 @@ ipcMain.handle('scan-game-saves', async (event, payload) => {
 
 ipcMain.handle('authority-get-device-root-status', (_event, payload) => {
     const input = exactGateAPayload(payload, ['kind'], 'Device root status');
-    return gateAProfileStore().deviceRootStatus(input.kind);
+    const store = gateAProfileStore();
+    const status = store.deviceRootStatus(input.kind);
+    if (input.kind !== 'download-root') return status;
+    // Only the number is added here, not the folder's path.
+    const root = store.deviceRootPath('download-root')
+        || (process.platform === 'linux' ? linuxDefaultDownloadRoot() : path.join(app.getPath('userData'), 'SailDownloads'));
+    return { ...status, freeBytes: freeBytes(root) };
+});
+
+// Where something is kept on this PC, for the info buttons in settings. The page names the thing, never a path, and
+// what it gets back is only shown: no other call takes that path as an input.
+function localLocation(target, gameId) {
+    const store = gateAProfileStore();
+    const deviceRoot = (kind, inside, fallback) => {
+        const chosen = store.deviceRootPath(kind);
+        if (chosen) return { path: path.join(chosen, inside) };
+        return store.deviceRootStatus(kind).state === 'active' ? { path: '', missing: true } : { path: fallback, isDefault: true };
+    };
+    if (target === 'download-root') return deviceRoot('download-root', '', process.platform === 'linux' ? linuxDefaultDownloadRoot() : path.join(app.getPath('userData'), 'SailDownloads'));
+    if (target === 'snapshots') return deviceRoot('archive-root', 'Sail Maintenance', path.join(app.getPath('userData'), 'maintenance'));
+    if (target === 'save-versions') return { path: path.join(os.homedir(), 'SailLauncherSaves') };
+    if (target === 'user-data') return { path: app.getPath('userData') };
+    if (!['game-exe', 'game-save'].includes(target)) throw new Error('Unknown location.');
+    if (!gameId) return { path: '' };
+    const status = store.capabilityStore.status(store.authorityScope(gameId));
+    const known = target === 'game-exe' ? status.execution : status.filesystems.find(record => record.kind === 'save');
+    if (!known || known.state !== 'active') return { path: '' };
+    try {
+        const request = { gameId, capabilityId: known.capabilityId, expectedRevision: known.revision };
+        return target === 'game-exe'
+            ? { path: store.validateExecutionCapability({ ...request, operation: 'reveal' }).details.executablePath || '', file: true }
+            : { path: store.validateFilesystemCapability({ ...request, operation: 'save-read' }).details.rootPath || '' };
+    } catch (_) { return { path: '', missing: true }; }
+}
+// Experimental Discord friends. The token only ever comes in here; answers hold names and statuses.
+let discordFriends = null;
+ipcMain.handle('discord-friends', (_event, payload) => {
+    const input = exactGateAPayload(payload, ['action', 'token'], 'Discord friends');
+    if (!discordFriends) return { state: 'off', friends: [] };
+    if (input.action === 'save') return { problem: discordFriends.save(input.token) };
+    if (input.action === 'forget') discordFriends.forget();
+    return discordFriends.snapshot();
+});
+// Nexus Mods with the person's own account. Answers never hold the tokens or the key.
+let nexusMods = null;
+function nexusModsService() {
+    if (nexusMods) return nexusMods;
+    const page = require('./runtime/nexusWindow').createNexusWindow({ BrowserWindow, session, parent: () => mainWindow, openExternal: url => shell.openExternal(url).catch(() => {}) });
+    nexusMods = require('./runtime/nexusMods').createNexusMods({
+        filePath: path.join(app.getPath('userData'), 'nexus-mods.json'), workFolder: path.join(app.getPath('userData'), 'nexus-downloads'),
+        safeStorage: require('./runtime/protectedStorage').protectStorage(safeStorage), version: app.getVersion(), askInWindow: page.ask, signOut: page.signOut, openExternal: url => shell.openExternal(url),
+        onProgress: (id, progress) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('nexus-progress', id, progress); }
+    });
+    return nexusMods;
+}
+ipcMain.handle('nexus-mods', (_event, payload) => {
+    const { action, request } = exactGateAPayload(payload, ['action', 'request'], 'Nexus Mods');
+    const service = nexusModsService(), input = request && typeof request === 'object' ? request : {};
+    switch (action) {
+        case 'status': return service.status();
+        case 'connect': return service.connect(input.key);
+        case 'sign-in': return service.signIn().finally(() => {
+            // The browser is in front now.
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.focus();
+        });
+        case 'cancel-sign-in': return service.cancelSignIn();
+        case 'disconnect': return service.disconnect();
+        case 'mods': return service.mods(input);
+        case 'facets': return service.facets(input);
+        case 'mod': return service.mod(input);
+        case 'download': return service.download(input);
+        case 'cancel': return service.cancel(input.id);
+        case 'discard': return service.discard(input.id);
+        default: throw new Error('Unknown Nexus Mods request.');
+    }
+});
+ipcMain.handle('local-location', async (_event, payload) => {
+    const input = exactGateAPayload(payload, ['target', 'action', 'gameId'], 'Local location');
+    const place = localLocation(String(input.target || ''), String(input.gameId || ''));
+    const exists = !!place.path && fs.existsSync(place.path);
+    if (input.action === 'describe') return { path: place.path, exists, isDefault: !!place.isDefault, missing: !!place.missing };
+    if (!place.path) return { done: false };
+    if (input.action === 'copy') { require('electron').clipboard.writeText(place.path); return { done: true }; }
+    if (input.action !== 'open' || !exists) return { done: false };
+    if (place.file) { shell.showItemInFolder(place.path); return { done: true }; }
+    return { done: !await shell.openPath(place.path) };
 });
 
 ipcMain.handle('pick-download-folder', async event => {
@@ -7343,48 +7505,7 @@ else {
                 const match = stdout.match(/SteamPath\s+REG_SZ\s+(.*)/);
                 if (!match) return resolve([]);
                 const steamPath = match[1].trim().replace(/\//g, '\\');
-                const libraryFoldersPath = path.join(steamPath, 'steamapps', 'libraryfolders.vdf');
-
-                let libraryPaths = [steamPath];
-                if (fs.existsSync(libraryFoldersPath)) {
-                    const vdf = fs.readFileSync(libraryFoldersPath, 'utf8');
-                    const paths = [...vdf.matchAll(/"path"\s+"([^"]+)"/g)].map(m => m[1].replace(/\\\\/g, '\\'));
-                    libraryPaths = [...new Set([...libraryPaths, ...paths])];
-                }
-
-                let games = [];
-                libraryPaths.forEach(lib => {
-                    const appsPath = path.join(lib, 'steamapps');
-                    if (!fs.existsSync(appsPath)) return;
-                    const files = fs.readdirSync(appsPath).filter(f => f.startsWith('appmanifest_') && f.endsWith('.acf'));
-                    files.forEach(f => {
-                        try {
-                            const acf = fs.readFileSync(path.join(appsPath, f), 'utf8');
-                            const nameMatch = acf.match(/"name"\s+"([^"]+)"/);
-                            const idMatch = acf.match(/"appid"\s+"([^"]+)"/);
-                            const dirMatch = acf.match(/"installdir"\s+"([^"]+)"/); // <-- We grab the folder name here
-
-                            // AppID 228980 is Steamworks Common Redistributables, skip it
-                            if (nameMatch && idMatch && dirMatch && idMatch[1] !== "228980") {
-
-                                // Figure out exactly where the game folder is on this specific drive
-                                const gameFolderPath = path.join(lib, 'steamapps', 'common', dirMatch[1]);
-
-                                // Send in the detective to find the .exe!
-                                const guessedExe = findBestExe(gameFolderPath, nameMatch[1]);
-
-                                // Save it to the array
-                                games.push({
-                                    name: nameMatch[1],
-                                    steamAppId: idMatch[1],
-                                    executablePath: guessedExe || '',
-                                    platform: 'steam'
-                                });
-                            }
-                        } catch (e) { }
-                    });
-                });
-                resolve(games);
+                resolve(readSteamLibraryRows(steamPath, findBestExe));
             });
         });
     }
@@ -7535,6 +7656,7 @@ else {
         // aria2 also watches Sail's process and exits with it if this cannot finish.
         if (aria2Pool) { aria2Pool.shutdown().catch(() => {}); aria2Pool = null; }
         if (achievementService) achievementService.dispose();
+        if (discordFriends) discordFriends.stop();
         if (nativeProvider) nativeProvider.dispose();
         protonManager?.downloads?.dispose();
         protonManager?.installations?.dispose();
@@ -7613,6 +7735,15 @@ else {
                 if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('account-signed-out-notice');
                 notifySailHubGuestAuthChange();
             };
+        }
+        if (platformSupport.features.remoteContent.available && platformSupport.features.discord.available) {
+            discordFriends = require('./runtime/discordFriends').createDiscordFriends({
+                filePath: path.join(app.getPath('userData'), 'discord-friends.json'),
+                safeStorage: require('./runtime/protectedStorage').protectStorage(safeStorage),
+                WebSocket: require('ws'),
+                onChange: now => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('discord-friends-changed', now); }
+            });
+            discordFriends.start();
         }
         maintenanceService = registerMaintenanceIpc({
             app, ipcMain: supportedIpcMain, BrowserWindow, dialog, shell, providerEnabled: platformSupport.features.maintenance.available,

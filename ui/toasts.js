@@ -167,7 +167,7 @@
         if (event.key === 'Escape') { closePanel(); const button = document.getElementById('notificationCenterBtn'); if (button) button.focus(); }
     }
 
-    function toggleNotificationCenter() {
+    function ensurePanel() {
         if (!panel) {
             panel = document.createElement('div');
             panel.className = 'sail-notify-panel';
@@ -186,10 +186,19 @@
             header.append(title, clear);
             const list = document.createElement('div');
             list.className = 'sail-notify-list';
-            panel.append(header, list);
+            const slot = document.createElement('div');
+            slot.className = 'sail-notify-slot'; // the download popup, when it was moved here
+            panel.append(header, slot, list);
             document.body.appendChild(panel);
+            if (window.SailMotion) window.SailMotion.watch(panel, 'pop');
         }
-        if (!panel.hidden) { closePanel(); return; }
+        return panel;
+    }
+
+    /** open: false only closes it. */
+    function toggleNotificationCenter(open) {
+        ensurePanel();
+        if (!panel.hidden || open === false) { closePanel(); return; }
         panel.hidden = false;
         unread = 0;
         updateBell();
@@ -220,5 +229,6 @@
 
     window.sailToast = sailToast;
     window.toggleNotificationCenter = toggleNotificationCenter;
+    window.sailNotificationSlot = () => ensurePanel().querySelector('.sail-notify-slot');
     window.sailToastInternals = { isPlainSuccess, history };
 })();

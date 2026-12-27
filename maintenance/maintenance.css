@@ -229,7 +229,7 @@ body.glassmorphic-mode .maintenance-game-card,
 body.glassmorphic-mode #gpMaintenancePanel {
     background: var(--glass-card-bg) !important;
     border-color: var(--glass-border, var(--border-color)) !important;
-    backdrop-filter: blur(var(--glass-blur, 18px));
+    backdrop-filter: var(--glass-blur, blur(18px));
 }
 body.glassmorphic-mode .maintenance-setting-stack textarea,
 body.glassmorphic-mode .save-detection-candidates {

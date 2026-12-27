@@ -22,7 +22,11 @@ body.sl-layout.sl-bar-2 .custom-titlebar { display: grid !important; grid-templa
 body.sl-layout.sl-bar-2 .tb-version, body.sl-layout.sl-bar-2 .tb-brand { display: none !important; }
 body.sl-layout.sl-bar-2 .titlebar-controls { grid-column: 2; grid-row: 1; height: var(--sl-menu-h); }
 body.sl-layout.sl-bar-2 .titlebar-controls .titlebar-btn { width: 44px; font-size: 13px; }
-body.sl-layout.sl-bar-2 .titlebar-controls #supportersBtn { margin-right: 8px !important; }
+/* Sail places these for its own 45px title bar and without a bottom bar. */
+body.sl-layout.sl-bar-2 .sail-notify-panel { top: calc(var(--sl-bar-h) + 6px); -webkit-app-region: no-drag; }
+body.sl-layout .sl-bottom ~ #downloadDock:not(.in-notifications) { bottom: 44px !important; }
+/* The list needs its full width; the button that opens a folded sidebar is not on screen here. */
+body.sl-layout.sl-has-list #mainSidebar.collapsed { width: 260px !important; min-width: 0; }
 body.sl-layout.sl-bar-2 .titlebar-title { grid-column: 1 / -1; grid-row: 2; height: var(--sl-nav-h); min-width: 0; padding-left: 8px; overflow: hidden; gap: 4px; }
 body.sl-layout.sl-bar-2 .titlebar-title .nav-arrow { width: 32px; height: 32px; flex: none; }
 body.sl-layout.sl-bar-2 .account-pill { height: 22px; padding: 0 8px 0 4px; margin-right: 6px; gap: 6px; background: transparent !important; border: 0 !important; box-shadow: none !important; border-radius: 2px !important; color: var(--sl-text) !important; }
@@ -158,7 +162,7 @@ body.sl-layout.sl-portrait #gameGrid:not(.list-view) .game-card:hover .card-text
 /* One row only: extra rows collapse to nothing, so a card is never cut in half. */
 /* Only one row of cards shows, so the row clips; the padding (cancelled by the negative margin) leaves room for the hover
    scale and the focus ring, which used to be cut off at the outer cards and over the next heading. */
-.sl-shelf-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); grid-template-rows: auto; grid-auto-rows: 0; gap: 14px; overflow: hidden; padding: 6px; margin: -6px; }
+.sl-shelf-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); grid-template-rows: auto; grid-auto-rows: 0; gap: 0 14px; overflow: hidden; padding: 6px 6px 0; margin: -6px -6px 0; } /* one row: no gap or padding below it, the next row would show there */
 .sl-shelf-card { appearance: none; display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 0; background: transparent !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; transform: none !important; color: var(--sl-text) !important; font: inherit; text-align: left; text-transform: none; letter-spacing: 0; cursor: pointer; }
 .sl-shelf-when { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--sl-muted); }
 .sl-shelf-art { position: relative; display: block; aspect-ratio: 460 / 215; overflow: hidden; background: var(--sl-art); border: 1px solid var(--sl-line); border-radius: 2px; transition: transform .18s ease, box-shadow .18s ease; }
@@ -179,6 +183,9 @@ body.sl-layout.sl-hero .gp-banner { position: absolute; inset: 0; width: 100%; h
    about half of a 16:9 picture shows) and its upper part is kept, where faces usually are. */
 body.sl-layout.sl-hero .gp-header:has(> .gp-banner[src]:not([src=""]):not([src*="steamstatic.com"])) { height: clamp(340px, 27vw, 600px); }
 body.sl-layout.sl-hero .gp-banner:not([src*="steamstatic.com"]) { object-position: center 25%; }
+/* A game with only its small icon: shown as an icon, not stretched across the page. */
+body.sl-layout.sl-hero #gamePageView .gp-header.is-icon { height: clamp(240px, 22vw, 340px); background: radial-gradient(120% 140% at 50% 0%, color-mix(in srgb, var(--sl-accent) 30%, #14141a), #14141a 72%); }
+body.sl-layout.sl-hero #gamePageView .is-icon .gp-banner { inset: auto; top: 42%; left: 50%; width: 96px; height: 96px !important; object-fit: contain; translate: -50% -50%; }
 body.sl-layout.sl-hero .gp-header::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0, 0, 0, 0) 30%, color-mix(in srgb, var(--sl-bg) 72%, transparent) 78%, var(--sl-bg) 100%); pointer-events: none; }
 /* The title sits on the hero's own fade; Sail's full-width gradient panel behind it would show as a box. */
 body.sl-layout.sl-hero .gp-header-content { position: absolute; left: 40px; bottom: 24px; z-index: 2; width: auto; background: none; }

@@ -15,6 +15,8 @@ const MAX_REDIRECTS = 3;
 const CONNECT_TIMEOUT_MS = 8000;
 const TOTAL_TIMEOUT_MS = 20000;
 const REFERENCE_TTL_MS = 15 * 60 * 1000;
+const SOURCE_ADDRESS_RENEW_MS = 60 * 1000;
+const SOURCE_ADDRESS_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const MAX_REFERENCES = 600;
 const MAX_ACTIVE_DECODE_WORKERS = 4;
 const FITGIRL_GAME_CATEGORY_ID = '5';
@@ -167,7 +169,7 @@ function isOperationUrlAllowed(context, rawUrl) {
 }
 
 function buildOperationContext(payload, getReference) {
-    assertExactKeys(payload, ['operation'], ['query', 'appId', 'appIds', 'language', 'apiKey', 'steamId', 'steamIds', 'source', 'reference', 'page']);
+    assertExactKeys(payload, ['operation'], ['query', 'appId', 'appIds', 'language', 'apiKey', 'steamId', 'steamIds', 'source', 'reference', 'page', 'fullText']);
     const operation = boundedText(payload.operation, 'OPERATION', 40);
     let url;
 
@@ -224,15 +226,21 @@ function buildOperationContext(payload, getReference) {
             return createContext(operation, url);
         }
         case 'source.search': {
-            assertExactKeys(payload, ['operation', 'source', 'query'], ['page']);
+            assertExactKeys(payload, ['operation', 'source', 'query'], ['page', 'fullText']);
             const source = sourceId(payload.source);
+            if (payload.fullText !== undefined && (payload.fullText !== true || source !== 'steamgg')) fail('INVALID_REQUEST');
             const query = queryText(payload.query);
             const page = sourcePage(payload.page);
             if (source === 'steamgg') {
                 url = parseStrictUrl('https://steamgg.net/wp-json/wp/v2/posts');
                 url.searchParams.set('search', query);
+                // Searching the post texts is slower and puts games that only mention the words above
+                // the game itself, so titles are searched unless the renderer asks for everything.
+                if (!payload.fullText) url.searchParams.append('search_columns[]', 'post_title');
                 url.searchParams.set('per_page', '12');
-                url.searchParams.set('_embed', '1');
+                // Only the cover is needed from the embeds; whole posts were over 1 MB per search.
+                url.searchParams.set('_fields', 'id,type,link,title,_links.wp:featuredmedia,_embedded.wp:featuredmedia');
+                url.searchParams.set('_embed', 'wp:featuredmedia');
                 if (page > 1) url.searchParams.set('page', page);
                 return createContext(operation, url, { expectedType: 'json', source, page });
             }
@@ -254,6 +262,21 @@ function buildOperationContext(payload, getReference) {
             url = parseStrictUrl(`https://${SOURCE_HOSTS[source]}${page > 1 ? `/page/${page}/` : '/'}`);
             url.searchParams.set('s', query);
             return createContext(operation, url, { expectedType: 'html', source, page });
+        }
+        case 'source.latest': {
+            // The newest games of one source, for the start page of Game Downloads.
+            assertExactKeys(payload, ['operation', 'source']);
+            const source = sourceId(payload.source);
+            url = parseStrictUrl(`https://${SOURCE_HOSTS[source]}/wp-json/wp/v2/posts`);
+            if (source === 'fitgirl') url.searchParams.set('categories', FITGIRL_GAME_CATEGORY_ID);
+            url.searchParams.set('per_page', '12');
+            if (source === 'fitgirl') {
+                url.searchParams.set('_fields', 'id,type,link,title,categories,content');
+            } else {
+                url.searchParams.set('_fields', 'id,type,link,title,_links.wp:featuredmedia,_embedded.wp:featuredmedia');
+                url.searchParams.set('_embed', 'wp:featuredmedia');
+            }
+            return createContext(operation, url, { expectedType: 'json', source });
         }
         case 'source.fitgirlCovers': {
             assertExactKeys(payload, ['operation', 'query'], ['page']);
@@ -511,16 +534,54 @@ function withTimeout(promise, milliseconds, code) {
     });
 }
 
+/**
+ * Addresses of the download sources and Steam. Windows can need over 10 seconds for a lookup when a VPN adapter
+ * does not answer, so a known address is used at once and renewed behind it. TLS still checks the host name.
+ */
+function createSourceAddressBook(lookupImpl, now) {
+    const hosts = new Set([...Object.values(SOURCE_HOSTS), 'store.steampowered.com', 'api.steampowered.com', 'steamcommunity.com']);
+    const known = new Map();
+    const pending = new Map();
+    function lookup(hostname) {
+        if (pending.has(hostname)) return pending.get(hostname);
+        const request = resolvePinnedAddress(hostname, lookupImpl).then(address => {
+            if (hosts.has(hostname)) known.set(hostname, { address, at: now() });
+            return address;
+        }).finally(() => pending.delete(hostname));
+        pending.set(hostname, request);
+        return request;
+    }
+    return Object.freeze({
+        async resolve(hostname) {
+            const entry = known.get(hostname);
+            const age = entry ? now() - entry.at : Infinity;
+            if (age >= SOURCE_ADDRESS_MAX_AGE_MS) return { address: await lookup(hostname), remembered: false };
+            if (age >= SOURCE_ADDRESS_RENEW_MS) lookup(hostname).catch(() => {});
+            return { address: entry.address, remembered: true };
+        },
+        forget(hostname) { known.delete(hostname); }
+    });
+}
+
 async function fetchOperation(context, options, deadline) {
     let current = parseStrictUrl(context.url.href);
     for (let redirects = 0; ; redirects++) {
         if (!isOperationUrlAllowed(context, current)) fail('DESTINATION_NOT_ALLOWED');
         let remaining = deadline - Date.now();
         if (remaining <= 0) fail('TIMEOUT');
-        const address = await withTimeout(resolvePinnedAddress(current.hostname, options.lookupImpl), remaining, 'TIMEOUT');
+        const { address, remembered } = await withTimeout(options.addresses.resolve(current.hostname), remaining, 'TIMEOUT');
         remaining = deadline - Date.now();
         if (remaining <= 0) fail('TIMEOUT');
-        const response = await requestOnce(current, context, address, Object.assign({}, options, { totalTimeoutMs: remaining }));
+        let response;
+        try {
+            response = await requestOnce(current, context, address, Object.assign({}, options, { totalTimeoutMs: remaining }));
+        } catch (error) {
+            // The site may have moved since its address was remembered: look it up and try once more.
+            if (!remembered || !['NETWORK_FAILED', 'TIMEOUT'].includes(error.code) || Date.now() >= deadline) throw error;
+            options.addresses.forget(current.hostname);
+            redirects--;
+            continue;
+        }
         if (response.redirect !== undefined) {
             if (redirects >= options.maxRedirects) fail('TOO_MANY_REDIRECTS');
             const rawLocation = String(response.redirect);
@@ -629,7 +690,7 @@ function createRemoteDataService(options = {}) {
     const randomBytes = options.randomBytes || crypto.randomBytes;
     const now = options.now || Date.now;
     const limits = {
-        lookupImpl,
+        addresses: createSourceAddressBook(lookupImpl, now),
         requestImpl,
         now,
         maxCompressedBytes: options.maxCompressedBytes || MAX_COMPRESSED_BYTES,
@@ -695,6 +756,11 @@ function createRemoteDataService(options = {}) {
     }
 
     async function execute(payload) {
+        if (isPlainObject(payload) && payload.operation === 'source.prepare') {
+            assertExactKeys(payload, ['operation', 'source']);
+            await limits.addresses.resolve(SOURCE_HOSTS[sourceId(payload.source)]);
+            return {};
+        }
         const deadline = Date.now() + limits.totalTimeoutMs;
         const context = buildOperationContext(payload, getReference);
         if (Date.now() >= deadline) fail('TIMEOUT');
@@ -704,8 +770,9 @@ function createRemoteDataService(options = {}) {
         if (context.expectedType === 'json') {
             const data = decoded.data;
             const response = { data, pagination: responsePagination(context, fetched) };
-            if (context.operation === 'source.search'
-                && ['steamgg', 'fitgirl'].includes(context.source) && Array.isArray(data)) {
+            if ((context.operation === 'source.latest'
+                || context.operation === 'source.search' && ['steamgg', 'fitgirl'].includes(context.source))
+                && Array.isArray(data)) {
                 response.references = [];
                 for (const post of data) {
                     if (Date.now() >= deadline) fail('TIMEOUT');

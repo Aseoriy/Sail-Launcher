@@ -248,6 +248,17 @@ function safeUiCustom(value) {
     return result;
 }
 
+// Make `target` hold exactly what `clean` holds while staying the same object, nested ones included.
+function replaceContents(target, clean) {
+    if (!target || !clean || typeof target !== 'object' || typeof clean !== 'object'
+        || Array.isArray(target) !== Array.isArray(clean)) return clean;
+    const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+    for (const key of Object.keys(target)) if (!own(clean, key)) delete target[key];
+    if (Array.isArray(target)) target.length = clean.length;
+    for (const key of Object.keys(clean)) target[key] = replaceContents(own(target, key) ? target[key] : null, clean[key]);
+    return target;
+}
+
 function safeThemeId(value, fallback = 'theme-midnight') {
     const source = stringValue(value, 160).trim();
     if (/^theme-[a-z0-9-]{1,64}$/.test(source) || /^theme-custom-[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(source)) return source;
@@ -341,11 +352,44 @@ function setImageSource(image, value, options = {}) {
 
 const STEAM_INLINE_TAGS = new Set(['STRONG', 'B', 'EM', 'I', 'CODE', 'S']);
 const STEAM_BLOCK_TAGS = new Set(['P', 'DIV', 'UL', 'OL', 'LI', 'H3', 'H4', 'BLOCKQUOTE', 'PRE']);
+// Steam writes headings in many sizes; on a page of ours they are all one step below the section's own.
+const STEAM_HEADING_TAGS = new Set(['H1', 'H2', 'H5', 'H6']);
 const STEAM_DROP_TAGS = new Set([
     'SCRIPT', 'STYLE', 'SVG', 'MATH', 'FORM', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION',
     'BUTTON', 'IFRAME', 'OBJECT', 'EMBED', 'VIDEO', 'AUDIO', 'SOURCE', 'TRACK', 'CANVAS',
     'TEMPLATE', 'NOSCRIPT', 'META', 'LINK', 'BASE', 'FRAME', 'FRAMESET', 'PORTAL'
 ]);
+
+/**
+ * A game's description from Steam. Some games only have pictures with the words painted on them; the text alone would be
+ * an empty box, so those get Steam's short description and the pictures (a video shows its still picture).
+ */
+function steamDescription(document, html, short = '') {
+    const full = rebuildSteamRichText(document, html);
+    const words = full.cloneNode(true);
+    words.querySelectorAll('h3, h4').forEach(heading => heading.replaceWith(''));
+    if (words.textContent.trim().length >= 100) return full;
+    const parsed = new document.defaultView.DOMParser().parseFromString(typeof html === 'string' ? html.slice(0, 128 * 1024) : '', 'text/html');
+    const pictures = [...parsed.querySelectorAll('img[src], video[poster]')].slice(0, 12).map(found => {
+        const image = document.createElement('img');
+        image.className = 'steam-picture';
+        image.alt = '';
+        image.loading = 'lazy';
+        image.decoding = 'async';
+        // The size keeps the room free until the picture is there.
+        const [width, height] = ['width', 'height'].map(name => Number(found.getAttribute(name)));
+        if (width > 0 && height > 0 && width < 10000 && height < 10000) { image.width = width; image.height = height; }
+        image.addEventListener('error', () => { image.hidden = true; });
+        return setImageSource(image, found.getAttribute('src') || found.getAttribute('poster'), { allowSteam: true }) ? image : null;
+    }).filter(Boolean);
+    const intro = element(document, 'p');
+    intro.append(rebuildSteamRichText(document, short));
+    const hasIntro = !!intro.textContent.trim();
+    if (!hasIntro && !pictures.length) return full;
+    const result = document.createDocumentFragment();
+    result.append(...(hasIntro ? [intro] : []), ...pictures);
+    return result;
+}
 
 function rebuildSteamRichText(document, html, options = {}) {
     const source = typeof html === 'string' ? html.slice(0, options.maxLength || 128 * 1024) : '';
@@ -364,7 +408,8 @@ function rebuildSteamRichText(document, html, options = {}) {
                 continue;
             }
             if (child.nodeType !== 1) continue;
-            const tag = String(child.tagName || '').toUpperCase();
+            const name = String(child.tagName || '').toUpperCase();
+            const tag = STEAM_HEADING_TAGS.has(name) ? 'H4' : name;
             if (STEAM_DROP_TAGS.has(tag)) continue;
             if (tag === 'BR') {
                 nodes += 1;
@@ -413,7 +458,9 @@ module.exports = {
     STEAM_IMAGE_SUFFIXES,
     clearNode,
     element,
+    steamDescription,
     rebuildSteamRichText,
+    replaceContents,
     safeCssGradient,
     safeCssColor,
     safeCssLength,

@@ -10,6 +10,18 @@ function decodeUrlEntities(value) {
         .replace(/&#0*47;|&#x0*2f;/gi, '/');
 }
 
+// Decode the HTML codes in text taken from a web page, once: "&amp;lt;" becomes "&lt;". The result is plain text, not safe HTML.
+function decodeHtmlEntities(s) {
+    if (!s) return '';
+    const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+    return String(s).replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|([a-z]{2,8}));/gi, (match, decimal, hexadecimal, name) => {
+        if (name) return Object.prototype.hasOwnProperty.call(named, name.toLowerCase()) ? named[name.toLowerCase()] : match;
+        const codePoint = Number.parseInt(decimal || hexadecimal, decimal ? 10 : 16);
+        if (!Number.isSafeInteger(codePoint) || codePoint < 0x20 || codePoint > 0x10ffff || codePoint >= 0xd800 && codePoint <= 0xdfff) return '';
+        try { return String.fromCodePoint(codePoint); } catch (_) { return ''; }
+    });
+}
+
 function normalizeRemoteImageUrl(value, baseUrl) {
     const source = decodeUrlEntities(value).trim();
     if (!source || source.includes('\\')) return '';
@@ -74,7 +86,8 @@ function normalizeFitGirlPostCovers(posts) {
         const image = firstImageFromHtml(post.content && post.content.rendered, link.href);
         if (!image) continue;
         seen.add(link.href);
-        results.push({ url: link.href, image });
+        const size = fitGirlRepackSize(post.content && post.content.rendered);
+        results.push(size ? { url: link.href, image, size } : { url: link.href, image });
     }
     return results;
 }
@@ -107,11 +120,12 @@ function parseSteamRipResults(doc, options = {}) {
         const href = normalizeSteamRipResultUrl(link.getAttribute('href') || '', baseUrl);
         if (!href || seen.has(href)) return;
         const title = card.querySelector('h2.thumb-title a[href], h2.the-post-title, .screen-reader-text');
+        const fullName = title ? String(title.textContent || '').replace(/\s+/g, ' ').trim() : '';
         let name = title ? cleanText(title.textContent) : '';
         if (!name || name.length < 2) return;
         seen.add(href);
         name = name.replace(/\s*free\s*download.*/i, '').trim() || name;
-        results.push({ name, url: href, image: imageForCard(card, baseUrl) });
+        results.push({ name, fullName, url: href, image: imageForCard(card, baseUrl) });
     });
     return results;
 }
@@ -375,6 +389,196 @@ function preferredDownloadSet(sets, getAvailability, currentSet, canAutoStart = 
     return { set: null, status: candidates.length ? 'down' : 'none' };
 }
 
+// Search results are kept for a few minutes so paging back and forth, or repeating a
+// search, costs nothing. The limit stays well inside the 15 minute lifetime of the main
+// process' result references; one dropped sooner is renewed when its card is opened.
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const SEARCH_CACHE_MAX_ENTRIES = 60;
+
+// What the main process answers for a reference it no longer knows (publicError in security/remoteData.js).
+const REFERENCE_REFUSED_MESSAGE = 'This remote-data request is not allowed.';
+
+function downloadSearchCacheKey(source, query, page) {
+    const normalizedQuery = String(query || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const normalizedPage = Math.max(1, Math.min(1000, Math.trunc(Number(page) || 1)));
+    return `${String(source || '')}\n${normalizedQuery}\n${normalizedPage}`;
+}
+
+/** Small time- and size-bounded store, newest use last, for search and detail results. */
+function createDownloadSearchCache(options = {}) {
+    const ttlMs = Number(options.ttlMs) > 0 ? Number(options.ttlMs) : SEARCH_CACHE_TTL_MS;
+    const maxEntries = Number(options.maxEntries) > 0
+        ? Math.trunc(Number(options.maxEntries))
+        : SEARCH_CACHE_MAX_ENTRIES;
+    const clock = typeof options.now === 'function' ? options.now : Date.now;
+    const entries = new Map();
+
+    const expired = entry => clock() - entry.storedAt >= ttlMs;
+
+    return {
+        get(key) {
+            const entry = entries.get(key);
+            if (!entry) return null;
+            if (expired(entry)) { entries.delete(key); return null; }
+            // Re-insert so the least recently used entry stays first.
+            entries.delete(key);
+            entries.set(key, entry);
+            return entry.value;
+        },
+        set(key, value) {
+            if (value === undefined) return;
+            entries.delete(key);
+            entries.set(key, { value, storedAt: clock() });
+            for (const [storedKey, entry] of entries) {
+                if (!expired(entry)) break;
+                entries.delete(storedKey);
+            }
+            while (entries.size > maxEntries) entries.delete(entries.keys().next().value);
+        },
+        delete(key) { return entries.delete(key); },
+        clear() { entries.clear(); },
+        get size() { return entries.size; }
+    };
+}
+
+/**
+ * Split the active sources for a results page into the ones worth asking and the ones
+ * already known to have run out. An exhausted source is reported rather than dropped,
+ * so a thin page says why instead of looking broken.
+ */
+function sourcesForSearchPage(sourcePages, active, page) {
+    const wanted = Math.max(1, Math.trunc(Number(page) || 1));
+    const fetch = [];
+    const exhausted = [];
+    (Array.isArray(active) ? active : []).forEach(id => {
+        const known = sourcePages && Number.isInteger(sourcePages[id]) ? sourcePages[id] : null;
+        if (known !== null && wanted > known) exhausted.push(id);
+        else fetch.push(id);
+    });
+    return { fetch, exhausted };
+}
+
+function searchWords(value) {
+    return String(value || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+}
+
+/** True when one title has every searched word, or a word that starts with it ("witch" finds "Witcher"). */
+function anyTitleMatchesQuery(titles, query) {
+    const wanted = searchWords(query);
+    return titles.some(title => {
+        const words = searchWords(title);
+        return wanted.every(part => words.some(word => word.startsWith(part)));
+    });
+}
+
+const TITLE_VERSION = String.raw`(?:v(?:er(?:sion)?)?\.?\s?\d|build(?:\s*id)?[\s.\-_:]*\d)`;
+const TITLE_VERSION_START = new RegExp(String.raw`\s*(?:[,–—]|\s-)\s*(?=${TITLE_VERSION})`, 'i');
+const TITLE_EDITION = /\b(?:edition|remaster(?:ed)?|remake|redux|demo|playtest|prologue|vr|mod|hd|collection|bundle|director['’]?s cut)\b/i;
+const TITLE_BARE_VERSION = new RegExp(String.raw`\s+(?=(?:v\d+(?:\.\d+)+|build[\s.\-_]*\d{4,})\b)`, 'i');
+
+function titleVersion(text) {
+    const version = /(?:^|[^\p{L}\p{N}])v(?:er(?:sion)?)?\.?\s?(\d+(?:[._]\d+)*[a-z]?)(?![\p{L}])/iu.exec(text);
+    if (version) return `v${version[1].replace(/_/g, '.')}`;
+    const build = /\bbuild(?:\s*id)?[\s.\-_:]*(\d+)/i.exec(text);
+    return build ? `Build ${build[1]}` : '';
+}
+
+/**
+ * Split a source's post title ("Hades Free Download (v1.38)", "Hades – v1.38 + 2 DLCs") into the
+ * game's own title and its version. `key` is the same for the same game on every source; editions
+ * and remakes keep their own key, because they are different downloads.
+ */
+function describeDownloadTitle(name) {
+    const full = String(name || '').replace(/\s+/g, ' ').trim();
+    let title = full;
+    let extra = '';
+    const cut = (index, length = 0) => {
+        extra = `${title.slice(index + length)} ${extra}`;
+        title = title.slice(0, index);
+    };
+    const free = /\s*\bfree\s+download\b/i.exec(title);
+    if (free && free.index > 0) cut(free.index, free[0].length);
+    const version = TITLE_VERSION_START.exec(title) || TITLE_BARE_VERSION.exec(title);
+    if (version && version.index > 0) cut(version.index, version[0].length);
+    const additions = /\s+\+\s+(?=(?:all\s+|\d+\s+)?(?:dlcs?|bonus|online|multiplayer|update)\b|\d+\s+(?!(?:digital|deluxe|gold|ultimate|complete|definitive|remaster(?:ed)?|edition|bundle|collection)\b))/i.exec(title);
+    if (additions && additions.index > 0) cut(additions.index, additions[0].length);
+    // A bracket at the end belongs to the title only when it is a year or names another edition:
+    // "Resident Evil 4 (2023)", "Dark Souls (Remastered)".
+    let bracket;
+    while ((bracket = /\s*[([]([^()[\]]*)[)\]]\s*$/.exec(title)) && bracket.index > 0
+        && !/^(?:19|20)\d\d$/.test(bracket[1].trim())
+        && !(TITLE_EDITION.test(bracket[1]) && !titleVersion(bracket[1]))) cut(bracket.index);
+    title = title.replace(/[\s,:–—-]+$/, '').trim() || full;
+    const key = title.replace(/[™®©]/g, '').replace(/['’`]/g, '').replace(/&/g, ' and ')
+        .normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    return { title, version: titleVersion(extra), key };
+}
+
+/** "Hades: Deluxe Edition" -> "Hades", to find the game itself in the Steam store. */
+function withoutEditionName(title) {
+    return String(title || '')
+        .replace(/\s*[:,–—-]?\s*(?:(?:digital|super|deluxe|gold|ultimate|complete|definitive|premium|standard|supporter|collectors?|collector's|legend(?:ary)?|goty|game of the year|enhanced|special|starter|platinum|royal)\s+)+(?:edition|bundle|collection|pack)\s*$/i, '')
+        .trim() || String(title || '').trim();
+}
+
+/** Lower is closer to what was typed. */
+function downloadTitleDistance(title, query) {
+    const wanted = describeDownloadTitle(query).key;
+    const { key } = describeDownloadTitle(title);
+    if (!wanted) return 0;
+    if (key === wanted) return 0;
+    if (key.startsWith(`${wanted} `)) return 1;
+    if (key.startsWith(wanted)) return 2;
+    if (anyTitleMatchesQuery([title], query)) return 3;
+    return 4;
+}
+
+/** Order entries ({ id, item }) for one results page. Equal ones keep the order they came in. */
+function sortDownloadEntries(entries, order, query, sourceOrder = []) {
+    const rows = entries.map((entry, index) => ({
+        entry, index,
+        title: describeDownloadTitle(entry.item.name).key,
+        distance: order === 'match' ? downloadTitleDistance(entry.item.name, query) : 0,
+        source: sourceOrder.indexOf(entry.id)
+    }));
+    rows.sort((a, b) => {
+        const difference = order === 'name' ? a.title.localeCompare(b.title, 'en', { numeric: true })
+            : order === 'source' ? a.source - b.source
+                : a.distance - b.distance;
+        return difference || a.index - b.index;
+    });
+    return rows.map(row => row.entry);
+}
+
+/** Recent searches, newest first, each one once. */
+function rememberDownloadSearch(list, query, limit = 8) {
+    const text = String(query || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const earlier = (Array.isArray(list) ? list : []).filter(item => typeof item === 'string' && item.trim());
+    if (!text) return earlier.slice(0, limit);
+    return [text, ...earlier.filter(item => item.toLowerCase() !== text.toLowerCase())].slice(0, limit);
+}
+
+/** The newest posts of a WordPress source (SteamGG, SteamRIP), with their cover from the embedded media. */
+function normalizeLatestPosts(posts) {
+    return (Array.isArray(posts) ? posts : []).map(post => {
+        const media = post && post._embedded && Array.isArray(post._embedded['wp:featuredmedia'])
+            ? post._embedded['wp:featuredmedia'][0] : null;
+        return {
+            name: decodeHtmlEntities((post && post.title && post.title.rendered) || ''),
+            url: (post && post.link) || '',
+            image: (media && typeof media.source_url === 'string' && media.source_url) || '',
+            reference: (post && post.sailReference) || ''
+        };
+    }).filter(item => item.name && item.url && item.reference);
+}
+
+/** "Repack Size: from 115.2/117.6 GB" in a FitGirl post -> "115.2 GB". */
+function fitGirlRepackSize(html) {
+    const text = decodeHtmlEntities(String(html || '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ');
+    const match = /repack size:\s*(?:from\s*)?([\d.,]+)(?:\s*[/~–-]\s*[\d.,]+)*\s*(TB|GB|MB)/i.exec(text);
+    return match ? `${match[1].replace(',', '.')} ${match[2].toUpperCase()}` : '';
+}
+
 function paginationWindow(currentPage, totalPages) {
     const total = Math.max(1, Math.min(1000, Math.trunc(Number(totalPages) || 1)));
     const current = Math.max(1, Math.min(total, Math.trunc(Number(currentPage) || 1)));
@@ -451,12 +655,65 @@ function repairDownloadedSteamGameMetadata(game) {
     return applySteamMetadataToDownloadedGame(game, game);
 }
 
+/**
+ * Whether a download fits: 'short' when it can't, 'tight' when there may be no room left to
+ * unpack it (the archive and the game are on the drive together), otherwise 'ok'.
+ */
+function downloadRoom(freeBytes, neededBytes) {
+    if (!(freeBytes >= 0) || !(neededBytes > 0)) return 'ok';
+    if (freeBytes < neededBytes) return 'short';
+    return freeBytes < neededBytes * 2 ? 'tight' : 'ok';
+}
+
+/**
+ * Steam's requirement lists (minimum, recommended) side by side.
+ * @param {{text: string, label: string}[][]} lists one list of lines per column
+ * @returns {{rows: {label: string, values: string[]}[], notes: string[]}} notes are lines without a label
+ */
+function requirementRows(lists) {
+    const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
+    const rows = [];
+    const notes = [];
+    lists.forEach((lines, column) => lines.forEach(line => {
+        const text = clean(line.text);
+        const heading = clean(line.label);
+        const label = heading.replace(/[\s:\uff1a]+$/, '');
+        if (!label || !text.startsWith(heading)) {
+            if (text && !notes.includes(text)) notes.push(text);
+            return;
+        }
+        const value = text.slice(heading.length).replace(/^[\s:\uff1a]+/, '');
+        if (!value) return;
+        let row = rows.find(other => other.label === label);
+        if (!row) rows.push(row = { label, values: lists.map(() => '') });
+        row.values[column] = row.values[column] ? `${row.values[column]}, ${value}` : value;
+    }));
+    return { rows, notes };
+}
+
 module.exports = {
+    downloadRoom,
+    requirementRows,
     DOWNLOAD_SKIP_FILE_RE,
     FITGIRL_GAME_CATEGORY_ID,
+    REFERENCE_REFUSED_MESSAGE,
+    SEARCH_CACHE_MAX_ENTRIES,
+    SEARCH_CACHE_TTL_MS,
     STEAMRIP_DOWNLOAD_HOST_RE,
+    anyTitleMatchesQuery,
     applySteamMetadataToDownloadedGame,
     cleanDownloadedGameName,
+    createDownloadSearchCache,
+    describeDownloadTitle,
+    downloadTitleDistance,
+    fitGirlRepackSize,
+    normalizeLatestPosts,
+    rememberDownloadSearch,
+    sortDownloadEntries,
+    withoutEditionName,
+    downloadSearchCacheKey,
+    sourcesForSearchPage,
+    decodeHtmlEntities,
     firstImageFromHtml,
     fullScreenshotImageUrl,
     normalizeFitGirlPostCovers,

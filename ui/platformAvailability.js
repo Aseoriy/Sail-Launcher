@@ -17,7 +17,10 @@ function installPlatformAvailability(document, ipc) {
             document.body.append(element);
         }
         // The close mark makes it obvious the notice can be dismissed; it also leaves on its own.
-        element.textContent = `${message}   ✕`;
+        // Its own element, so the message is translated like any other text.
+        const mark = document.createElement('span');
+        mark.textContent = '   ✕';
+        element.replaceChildren(document.createTextNode(String(message)), mark);
         if (typeof setTimeout === 'function') {
             clearTimeout(element.dismissTimer);
             element.dismissTimer = setTimeout(() => element.remove(), 10000);

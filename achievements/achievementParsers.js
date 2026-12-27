@@ -57,6 +57,18 @@ function localizedText(value) {
     return '';
 }
 
+// Most listed pictures are not on disk. Looking in a list of the folder's files is far quicker than asking for each.
+function folderHasFile(candidate, options) {
+    const folder = path.dirname(candidate);
+    const key = `files:${folder}`;
+    let names = options.checkedFolders.get(key);
+    if (!names) {
+        try { names = new Set((options.fs || fs).readdirSync(folder).map(name => String(name).toLowerCase())); } catch (_) { names = new Set(); }
+        options.checkedFolders.set(key, names);
+    }
+    return names.has(path.basename(candidate).toLowerCase());
+}
+
 function localArtworkPath(value, options = {}) {
     const raw = localizedText(value);
     if (!raw || /^[a-z][a-z\d+.-]*:/i.test(raw) || /^[\\/]{2}/.test(raw)) return null;
@@ -92,6 +104,7 @@ function localArtworkPath(value, options = {}) {
     }
     for (const candidate of candidates) {
         try {
+            if (options.checkedFolders && !path.isAbsolute(raw) && !folderHasFile(candidate, options)) continue;
             const approvedCandidate = Object.hasOwn(options, 'approvedRoots')
                 ? resolveApprovedPath(candidate, options, 'file')
                 : candidate;
@@ -570,8 +583,9 @@ function parseAchievementText(text, filePath = 'achievements.ini', options = {})
     };
 }
 
-function readAchievementFile(filePath, options = {}) {
-    const fileSystem = options.fs || fs;
+function readAchievementFile(filePath, readOptions = {}) {
+    const fileSystem = readOptions.fs || fs;
+    const options = typeof fileSystem.readdirSync === 'function' ? { ...readOptions, checkedFolders: new Map() } : readOptions;
     const maxBytes = Number(options.maxBytes) || MAX_ACHIEVEMENT_FILE_BYTES;
     const approvedFilePath = Object.hasOwn(options, 'approvedRoots')
         ? resolveApprovedPath(filePath, options, 'file')

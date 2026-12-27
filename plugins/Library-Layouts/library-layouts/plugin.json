@@ -1,9 +1,10 @@
 {
     "name": "Library Layouts",
-    "version": "2.3.5",
+    "version": "2.5.1",
     "author": "Aseoriy",
     "description": "A layout engine for Sail: re-lays out the whole launcher from layout packs, like themes for other game clients. Steam comes built in (a menu bar and top tabs, a game list on the left, a cover-art home page and a hero game page). Install more layouts from Sail Hub or make your own.",
     "main": "index.js",
+    "icon": "monitor",
     "platforms": [
         "win32",
         "linux"
@@ -11,13 +12,14 @@
     "settings": [
         {
             "type": "heading",
-            "label": "Layout"
+            "label": "Choose a layout",
+            "tab": "Layout"
         },
         {
             "id": "layout",
             "type": "select",
             "label": "Layout",
-            "description": "Which layout Sail uses. Installed layout packs show up here too. Off puts Sail back exactly as it was.",
+            "description": "Which layout Sail uses. Installed layout packs show up here too. Off puts Sail back exactly as it was. An installed layout has its own settings, in the Plugin Manager.",
             "default": "steam",
             "options": [
                 {
@@ -32,11 +34,12 @@
         },
         {
             "type": "heading",
-            "label": "Steam layout"
-        },
-        {
-            "type": "heading",
-            "label": "Buttons and pages"
+            "label": "Buttons and pages",
+            "tab": "Steam layout",
+            "showIf": {
+                "id": "layout",
+                "is": "steam"
+            }
         },
         {
             "id": "actionButtons",
@@ -81,7 +84,11 @@
         },
         {
             "type": "heading",
-            "label": "Look"
+            "label": "Look",
+            "showIf": {
+                "id": "layout",
+                "is": "steam"
+            }
         },
         {
             "id": "colors",
@@ -99,7 +106,11 @@
         },
         {
             "type": "heading",
-            "label": "Home page and panels"
+            "label": "Home page and panels",
+            "showIf": {
+                "id": "layout",
+                "is": "steam"
+            }
         },
         {
             "id": "recentShelf",
@@ -124,7 +135,8 @@
         },
         {
             "type": "heading",
-            "label": "For layout makers"
+            "label": "For layout makers",
+            "tab": "For layout makers"
         },
         {
             "id": "devMode",
@@ -139,7 +151,11 @@
             "label": "Layout folder",
             "description": "The unzipped folder that holds your layout's plugin.json. Paste its path here, or pick it with Choose folder in the developer panel.",
             "default": "",
-            "maxLength": 500
+            "maxLength": 500,
+            "showIf": {
+                "id": "devMode",
+                "is": true
+            }
         }
     ],
     "id": "aseoriy.library-layouts"

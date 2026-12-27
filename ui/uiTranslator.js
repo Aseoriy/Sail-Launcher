@@ -69,8 +69,8 @@ function compileTable(raw) {
         const longest = literals.reduce((a, b) => (b.length > a.length ? b : a), '');
         patterns.push({ re: new RegExp('^' + body + '$', 'su'), order, suffixSlots, target, longest, literalLength: literals.join('').length });
     }
-    // Longer, more specific patterns first.
-    patterns.sort((a, b) => b.longest.length - a.longest.length);
+    // Longer, more specific patterns first: "Played {0} days ago" before "{0} days ago".
+    patterns.sort((a, b) => b.longest.length - a.longest.length || b.literalLength - a.literalLength);
     return { exact, lower, patterns };
 }
 

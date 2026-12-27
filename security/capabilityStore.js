@@ -6,6 +6,9 @@ const fsExtra = require('fs-extra');
 const path = require('path');
 
 const CAPABILITY_SCHEMA = 1;
+// Every use of a permission leaves a used-up record behind, and the whole file is written each time.
+const MAX_CONSUMED_RECORDS = 1000;
+const KEPT_CONSUMED_RECORDS = 500;
 const CAPABILITY_STATES = new Set(['pending-review', 'active', 'revoked']);
 const EXECUTION_OPERATIONS = Object.freeze([
     'launch', 'backup-list', 'backup-create', 'backup-restore', 'backup-open',
@@ -504,6 +507,15 @@ class CapabilityStore {
         const targetPath = type === 'execution' ? this.executionPath : this.filesystemPath;
         if (target.records.length > 20000) {
             target.records = target.records.filter(record => record.state !== 'revoked').slice(-18000);
+        }
+        // A used-up ID is refused whether or not its record is still here. Download folders stay: a finished download's
+        // install folder is found again through them.
+        const consumed = target.records.filter(record => record.state === 'revoked' && record.revokedReason === 'consumed'
+            && record.source !== 'download-result');
+        if (consumed.length > MAX_CONSUMED_RECORDS) {
+            consumed.sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
+            const old = new Set(consumed.slice(KEPT_CONSUMED_RECORDS));
+            target.records = target.records.filter(record => !old.has(record));
         }
         durableWriteJson(targetPath, target);
     }

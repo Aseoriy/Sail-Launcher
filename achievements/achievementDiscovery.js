@@ -53,25 +53,33 @@ function resolveApprovedPath(targetPath, options = {}, expectedKind = '') {
         && (candidate.kind === 'file' ? samePath(target, candidate.path) : pathInside(target, candidate.path)));
     if (!root) return null;
     const rootPath = path.resolve(root.path);
+    // Reading one file can ask about hundreds of pictures next to it; the folders are checked once per read.
+    const checked = options.checkedFolders instanceof Map ? options.checkedFolders : null;
     try {
-        const rootLinkStat = fileSystem.lstatSync(rootPath);
-        if (rootLinkStat.isSymbolicLink()) return null;
-        const rootRealPath = fileSystem.realpathSync.native
-            ? fileSystem.realpathSync.native(rootPath)
-            : fileSystem.realpathSync(rootPath);
-        if (!samePath(rootRealPath, rootPath)) return null;
-        const rootStat = fileSystem.statSync(rootRealPath);
-        if (root.kind === 'file' && !rootStat.isFile() || root.kind === 'directory' && !rootStat.isDirectory()) return null;
-        if (root.dev !== undefined && String(root.dev) !== String(rootStat.dev)
-            || root.ino !== undefined && String(root.ino) !== String(rootStat.ino)
-            || Number.isFinite(root.birthtimeMs) && Number(root.birthtimeMs) !== Math.round(rootStat.birthtimeMs || 0)) return null;
+        let rootRealPath = checked && checked.get(root);
+        if (!rootRealPath) {
+            const rootLinkStat = fileSystem.lstatSync(rootPath);
+            if (rootLinkStat.isSymbolicLink()) return null;
+            rootRealPath = fileSystem.realpathSync.native
+                ? fileSystem.realpathSync.native(rootPath)
+                : fileSystem.realpathSync(rootPath);
+            if (!samePath(rootRealPath, rootPath)) return null;
+            const rootStat = fileSystem.statSync(rootRealPath);
+            if (root.kind === 'file' && !rootStat.isFile() || root.kind === 'directory' && !rootStat.isDirectory()) return null;
+            if (root.dev !== undefined && String(root.dev) !== String(rootStat.dev)
+                || root.ino !== undefined && String(root.ino) !== String(rootStat.ino)
+                || Number.isFinite(root.birthtimeMs) && Number(root.birthtimeMs) !== Math.round(rootStat.birthtimeMs || 0)) return null;
+            if (checked) checked.set(root, rootRealPath);
+        }
 
         if (root.kind === 'directory') {
             const relative = path.relative(rootPath, target);
             let cursor = rootPath;
             for (const segment of relative ? relative.split(path.sep) : []) {
                 cursor = path.join(cursor, segment);
+                if (checked && checked.has(cursor)) continue;
                 if (fileSystem.lstatSync(cursor).isSymbolicLink()) return null;
+                if (checked && cursor !== target) checked.set(cursor, true);
             }
         }
         const linkStat = fileSystem.lstatSync(target);
@@ -103,22 +111,46 @@ function findLinuxSteamRoot(options = {}) {
     return '';
 }
 
+// Asking Windows for Steam's folder starts a program and blocks Sail while it runs (about 0.2 s), and one library
+// scan needs the answer for every game. It is looked up once and kept for a while; an empty answer is asked
+// again sooner, in case Steam was just installed.
+const STEAM_ROOT_QUERY = ['query', 'HKCU\\Software\\Valve\\Steam', '/v', 'SteamPath'];
+const STEAM_ROOT_OPTIONS = { encoding: 'utf8', windowsHide: true, timeout: 3000 };
+let knownSteamRoot = null;
+let steamRootLookup = null;
+
+function steamRootFromRegistry(output) {
+    const match = String(output).match(/SteamPath\s+REG_SZ\s+(.+)/i);
+    return match ? match[1].trim().replace(/\//g, '\\') : '';
+}
+
+function rememberSteamRoot(root) {
+    knownSteamRoot = { root, until: Date.now() + (root ? 10 * 60 * 1000 : 30 * 1000) };
+    return root;
+}
+
+// Fills the answer in the background, so the first scan does not have to wait for it.
+function prepareSteamRoot({ execFile = childProcess.execFile } = {}) {
+    if (process.platform !== 'win32') return Promise.resolve('');
+    if (knownSteamRoot && knownSteamRoot.until > Date.now()) return Promise.resolve(knownSteamRoot.root);
+    if (!steamRootLookup) steamRootLookup = new Promise(resolve => {
+        execFile('reg.exe', STEAM_ROOT_QUERY, STEAM_ROOT_OPTIONS, (error, output) => {
+            steamRootLookup = null;
+            resolve(rememberSteamRoot(error ? '' : steamRootFromRegistry(output)));
+        });
+    });
+    return steamRootLookup;
+}
+
 function findSteamRoot(options = {}) {
     if (Object.prototype.hasOwnProperty.call(options, 'steamRoot')) return options.steamRoot || '';
     if (process.platform === 'linux') return findLinuxSteamRoot(options);
     if (process.platform !== 'win32') return '';
+    if (!options.execFileSync && knownSteamRoot && knownSteamRoot.until > Date.now()) return knownSteamRoot.root;
     const run = options.execFileSync || childProcess.execFileSync;
-    try {
-        const output = run('reg.exe', ['query', 'HKCU\\Software\\Valve\\Steam', '/v', 'SteamPath'], {
-            encoding: 'utf8',
-            windowsHide: true,
-            timeout: 3000
-        });
-        const match = String(output).match(/SteamPath\s+REG_SZ\s+(.+)/i);
-        return match ? match[1].trim().replace(/\//g, '\\') : '';
-    } catch (_) {
-        return '';
-    }
+    let root = '';
+    try { root = steamRootFromRegistry(run('reg.exe', STEAM_ROOT_QUERY, STEAM_ROOT_OPTIONS)); } catch (_) { /* Steam is not installed. */ }
+    return options.execFileSync ? root : rememberSteamRoot(root);
 }
 
 function resolveInstalledSteamApp(appIdInput, options = {}) {
@@ -405,6 +437,7 @@ module.exports = {
     collectMappedFiles,
     discoverAchievementFiles,
     findSteamRoot,
+    prepareSteamRoot,
     gameRoots,
     isAchievementFilePath,
     normalizedPath,

@@ -69,7 +69,7 @@ module.exports = function(SailAPI) {
             return dt > 0 ? ((1 - di / dt) * 100) : 0;
         }
         prevCpu = { idle, total };
-        return 0;
+        return null;
     }
 
     function getRam() {
@@ -119,7 +119,8 @@ module.exports = function(SailAPI) {
         }
     }
     function updateGpu(gpuEl) {
-        if (!gpuEl || gpuQueryInFlight) return;
+        // Starting nvidia-smi takes a moment each time, so not while another window (a game, for example) is in use.
+        if (!gpuEl || gpuQueryInFlight || (!document.hasFocus() && gpuEl.textContent !== '--%')) return;
         if (nvidiaSmiMissing) { showGpu(gpuEl, process.platform === 'linux' ? sysfsGpuLoad() : -1); return; }
         gpuQueryInFlight = true;
         execFile(process.platform === 'win32' ? 'nvidia-smi.exe' : 'nvidia-smi', ['--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'], {
@@ -143,7 +144,7 @@ module.exports = function(SailAPI) {
         const gpuEl = document.getElementById('hwGpu');
 
         const cpu = getCpu();
-        if (cpuEl) { cpuEl.textContent = Math.round(cpu) + '%'; colorize(cpuEl, cpu); }
+        if (cpuEl && cpu !== null) { cpuEl.textContent = Math.round(cpu) + '%'; colorize(cpuEl, cpu); }
 
         const ram = getRam();
         if (ramEl) { ramEl.textContent = Math.round(ram) + '%'; colorize(ramEl, ram); }
@@ -152,12 +153,15 @@ module.exports = function(SailAPI) {
     }
 
     update();
+    // The processor load is the difference between two looks, so the first number needs a second one soon.
+    const firstLook = setTimeout(update, 1000);
     const timer = setInterval(update, 5000);
     const onVisible = () => { if (!document.hidden) update(); };
     document.addEventListener('visibilitychange', onVisible);
     console.log('[Plugin] Hardware Monitor loaded');
     return {
         dispose() {
+            clearTimeout(firstLook);
             clearInterval(timer);
             document.removeEventListener('visibilitychange', onVisible);
             widget.remove();

@@ -408,7 +408,7 @@
             document.removeEventListener('scroll', onScroll, true);
             window.removeEventListener('blur', onAway);
             window.removeEventListener('resize', onAway);
-            menu.remove();
+            if (window.SailMotion) window.SailMotion.dismiss(menu); else menu.remove();
             if (restoreFocus && returnFocus && returnFocus.isConnected && typeof returnFocus.focus === 'function') returnFocus.focus();
         }
         closeContextMenu = close;

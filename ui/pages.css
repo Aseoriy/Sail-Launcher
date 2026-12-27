@@ -1,0 +1,371 @@
+/* How pages move, and the look of the library, a game's page, Achievements and Downloads.
+   The library and game page rules stop while a layout plugin is active (body.sl-layout): the plugin draws those. */
+
+/* ---------- Moving between pages (ui/motion.js) ----------
+   The page that is leaving stays in place over the new one while it fades. */
+.sail-leaving { display: var(--sail-old-display) !important; pointer-events: none !important; }
+.sail-closing { display: var(--sail-old-display) !important; pointer-events: none !important; }
+.sail-leaving, .sail-leaving * { transition: none !important; } /* not animation: a page that stays would play its entrance again */
+.sail-left {
+    position: absolute !important;
+    top: var(--sail-old-top, 0);
+    left: var(--sail-old-left, 0);
+    box-sizing: border-box !important;
+    width: var(--sail-old-width) !important;
+    height: var(--sail-old-height) !important;
+    margin: 0 !important;
+    overflow: clip !important;
+}
+/* A page drawn once before it is opened (prewarmPages in index.html). Not quite invisible, or it would not be drawn.
+   On a layer of its own it is drawn in full and faded afterwards; faded first, its shadows would round to nothing. */
+#mainScroller > .sail-warming, #downloadDetailPanel.sail-warming {
+    display: flex !important;
+    position: absolute !important;
+    top: var(--sail-warm-top, 0);
+    left: 0;
+    box-sizing: border-box !important;
+    width: 100% !important;
+    height: var(--sail-warm-height) !important;
+    padding: 30px 40px !important;
+    overflow: clip !important;
+    opacity: .001;
+    will-change: opacity;
+    pointer-events: none !important;
+}
+#mainScroller > #gamePageView.sail-warming { display: block !important; }
+/* A picture on its way from one page to the next. */
+.sail-travel { position: fixed; overflow: clip; pointer-events: none; }
+.sail-travel > div { position: absolute; top: 0; left: 0; overflow: hidden; }
+.dl-screenshot-viewer .sail-travel img, .sail-travel > div > * {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+    box-shadow: none;
+    opacity: 1;
+    transform: none;
+    transition: none;
+}
+.sail-tab-mark { position: absolute; inset: 0; z-index: -1; pointer-events: none; }
+#mainSidebar .sidebar-page-link.active-tab.sail-mark-moving { position: relative; isolation: isolate; overflow: visible; background: none !important; box-shadow: none !important; }
+
+/* ---------- Shared pieces ---------- */
+#achievementsView, #downloadsManagerView, #gamePageView, #workshopView {
+    --page-panel: color-mix(in srgb, var(--card-bg) 72%, transparent);
+    --page-line: color-mix(in srgb, var(--text-color) 9%, transparent);
+    --page-soft: color-mix(in srgb, var(--text-color) 6%, transparent);
+}
+.achievement-progress-track, .gp-achievement-mini-track, .dlpage-track { background: color-mix(in srgb, var(--text-color) 11%, transparent); }
+
+/* ---------- Achievements ---------- */
+#achievementsView { gap: 28px; }
+#achievementsView [hidden] { display: none; }
+#achievementsView .achievement-panel-title { margin: 0 0 12px; padding: 0; font-size: 16px; font-weight: 700; }
+
+.ach-overview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.ach-overview:has(#achievementClosePanel[hidden]) { grid-template-columns: minmax(0, 1fr); }
+.ach-total, .ach-close { padding: 22px 24px; border-radius: 16px; background: var(--page-panel); }
+.ach-total { display: flex; align-items: center; gap: 30px; }
+.ach-ring { position: relative; flex: none; width: 156px; height: 156px; }
+.ach-ring svg { width: 100%; height: 100%; transform: rotate(-90deg); }
+.ach-ring circle { fill: none; stroke-width: 9; }
+.ach-ring-track { stroke: color-mix(in srgb, var(--text-color) 10%, transparent); }
+.ach-ring-fill { stroke: var(--accent); stroke-dasharray: 100; stroke-linecap: round; }
+.ach-ring-text { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+.ach-ring-text strong { font-size: 34px; font-weight: 800; line-height: 1.05; }
+.ach-ring-text span { font-size: 11.5px; opacity: 0.6; }
+#achievementsView .achievement-summary-grid { flex: 1; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 24px; }
+#achievementsView .achievement-summary-card { padding: 0; border: 0; }
+#achievementsView .achievement-summary-value { font-size: 24px; color: var(--text-color); }
+#achievementsView .achievement-summary-label { margin-top: 1px; font-size: 12px; letter-spacing: 0; text-transform: none; }
+
+#achievementCloseList { display: grid; gap: 4px; margin: -6px -10px; }
+.ach-close-game { display: grid; grid-template-columns: 116px minmax(0, 1fr); align-items: center; gap: 14px; padding: 6px 10px; border-radius: 12px; cursor: pointer; transition: background 0.16s ease; }
+.ach-close-game:hover, .ach-close-game:focus-visible { background: var(--page-soft); }
+.ach-close-game:focus-visible, .achievement-game-card:focus-visible { outline: 2px solid var(--accent) !important; outline-offset: 2px; }
+.ach-close-art, .achievement-game-art {
+    position: relative; display: grid; place-items: center; overflow: hidden;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 24%, var(--card-bg)), var(--card-bg));
+}
+.ach-close-art { height: 54px; border-radius: 8px; }
+.ach-close-art > .app-ic, .achievement-game-art > .app-ic { width: 22px; height: 22px; opacity: 0.35; }
+.ach-close-art img, .achievement-game-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+/* The picture grows under the pointer and its last line of pixels then lies past the edge: the shade covers that too. */
+.achievement-game-art::after { inset: -1px; }
+.ach-close-copy .achievement-progress-track { height: 5px; margin-top: 7px; }
+.ach-close-copy .achievement-game-progress { margin-top: 5px; }
+.achievement-progress-fill { box-shadow: none; transform-origin: left; }
+
+#achievementRecentList, #achievementBrowseList { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+#achievementRecentList { grid-template-columns: repeat(auto-fill, minmax(max(300px, 30%), 1fr)); } /* six of them: never more than three in a row */
+#achievementsView .achievement-row {
+    grid-template-columns: 48px minmax(0, 1fr) auto; gap: 12px; padding: 11px 13px; border: 0; border-radius: 12px;
+    background: var(--page-panel); cursor: pointer; transition: background 0.16s ease;
+}
+#achievementsView .achievement-row:hover, #achievementsView .achievement-row:focus-visible { background: color-mix(in srgb, var(--text-color) 8%, var(--page-panel)); }
+#achievementsView .achievement-row :is(.achievement-icon, .achievement-icon-wrap) { width: 48px; height: 48px; }
+#achievementsView .achievement-description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+#achievementsView .achievement-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#achievementsView .achievement-state { align-self: start; }
+#achievementsView .achievement-empty { grid-column: 1 / -1; }
+
+#achievementsView .achievement-toolbar { flex-wrap: wrap; padding: 0; border: 0; }
+#achievementsView .achievement-toolbar[hidden] { display: none; }
+#achievementsView .achievement-toolbar input { flex: 1 1 170px; min-width: 150px; max-width: 420px; margin-left: auto; }
+#achievementsView .achievement-toolbar select { flex: 0 1 auto; width: auto; }
+#achievementsView .achievement-empty.is-first { grid-column: 1 / -1; padding: 12vh 20px; text-align: center; font-size: 14px; }
+#achievementsView .achievement-view-toggle { padding: 3px; border-radius: 10px; background: var(--page-soft); }
+#achievementsView .achievement-view-toggle button { border-radius: 8px !important; min-height: 32px; padding: 5px 16px; }
+#achievementsView .achievement-hub-panes { margin-top: -10px; }
+#achievementsView .achievement-game-grid { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 16px; }
+#achievementsView .achievement-game-card { border: 0; box-shadow: none; background: var(--page-panel); content-visibility: auto; contain-intrinsic-size: auto 212px; }
+#achievementsView .achievement-game-card:hover { background: color-mix(in srgb, var(--text-color) 8%, var(--page-panel)); }
+#achievementsView .achievement-game-art { height: 122px; }
+.achievement-game-card img { transition: transform 0.4s cubic-bezier(0.22, 1, 0.36, 1); }
+.achievement-game-card:hover img { transform: scale(1.05); }
+.ach-perfect {
+    position: absolute; z-index: 1; right: 8px; bottom: 8px; display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 99px;
+    background: rgba(12, 12, 16, 0.78); color: #facc15; font-size: 11px; font-weight: 700;
+}
+.ach-perfect .app-ic { width: 12px; height: 12px; }
+
+/* ---------- Downloads ---------- */
+#downloadsManagerView { gap: 22px; padding-bottom: 40px; }
+#downloadsManagerView [hidden] { display: none !important; }
+.dlm-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.dlm-head h1 { margin: 0; font-size: 30px; }
+.dlm-head p { min-height: 18px; margin: 5px 0 0; font-size: 13px; opacity: 0.64; font-variant-numeric: tabular-nums; }
+.dlm-head-actions { display: flex; align-items: center; gap: 10px; }
+#dlManagerToolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#dlFilterBar { display: flex; flex-wrap: wrap; gap: 6px; }
+#dlFilterBar button.dl-filter-chip { display: inline-flex; align-items: center; gap: 7px; padding: 8px 13px; border: 1px solid transparent !important; border-radius: 9px !important; background: var(--page-soft) !important; box-shadow: none !important; color: var(--text-color) !important; font-size: 12.5px; opacity: 0.72; transform: none !important; }
+#dlFilterBar button.dl-filter-chip:hover { opacity: 1; }
+#dlFilterBar button.dl-filter-chip.active { border-color: color-mix(in srgb, var(--accent) 34%, transparent) !important; background: color-mix(in srgb, var(--accent) 20%, transparent) !important; opacity: 1; }
+#dlFilterBar .dl-filter-chip > span:last-child { opacity: 0.6; }
+/* The page shows everything the small window in the corner does. */
+body.on-downloads-page #downloadDock:not(.in-notifications) { visibility: hidden; }
+#downloadManagerSearch { flex: 0 1 260px; min-width: 160px; margin-left: auto; padding: 9px 12px; border: 1px solid var(--border-color); border-radius: 9px; background: var(--page-soft); color: var(--text-color); }
+#dlManagerToolbar > button { padding: 8px 13px; font-size: 12.5px; }
+#downloadsPageBody { position: relative; display: flex; flex-direction: column; gap: 28px; }
+.dlm-section h2 { display: flex; align-items: center; gap: 9px; margin: 0 0 12px; font-size: 16px; }
+.dlm-count { padding: 1px 8px; border-radius: 99px; background: var(--page-soft); font-size: 11.5px; font-weight: 600; opacity: 0.8; }
+.dlm-rows { display: grid; gap: 8px; }
+.dlm-none { padding: 40px 0; text-align: center; font-size: 13px; opacity: 0.6; }
+#downloadsManagerView .dlpage-row { box-sizing: border-box; gap: 14px; padding: 11px 14px; border-radius: 12px; background: var(--page-panel); }
+#downloadsManagerView .dlpage-main { gap: 4px; }
+#downloadsManagerView .dlpage-name { min-width: 0; font-size: 14px; }
+#downloadsManagerView .dlpage-cover { width: 112px; height: 52px; border-radius: 8px; box-shadow: none; background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 22%, var(--card-bg)), var(--card-bg)); }
+#downloadsManagerView .dlp-actions { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+#downloadsManagerView .dlp-actions button { padding: 6px 12px; border-radius: 8px !important; font-size: 12px; }
+#downloadsManagerView .dlpage-state { font-size: 12px; opacity: 0.66; }
+#downloadsManagerView .dlpage-state.is-warning { color: color-mix(in srgb, #f59e0b 70%, var(--text-color)); opacity: 1; }
+#downloadsManagerView .dl-size-warning:empty { display: none; }
+.dlm-place { flex: none; width: 20px; text-align: center; font-size: 15px; font-weight: 700; opacity: 0.5; font-variant-numeric: tabular-nums; }
+
+#downloadsManagerView .dlpage-row.is-now { align-items: stretch; gap: 22px; padding: 18px; border-radius: 16px; }
+#downloadsManagerView .is-now .dlpage-cover { width: min(300px, 30%); height: auto; min-height: 140px; border-radius: 11px; }
+#downloadsManagerView .is-now .dlpage-main { justify-content: center; gap: 9px; }
+#downloadsManagerView .is-now .dlpage-name { font-size: 19px; font-weight: 700; }
+#downloadsManagerView .is-now .dlpage-state { font-size: 13px; }
+.dlm-progress { display: flex; align-items: center; gap: 14px; }
+.dlm-progress .dlpage-track { flex: 1; height: 9px; }
+.dlm-percent { min-width: 48px; text-align: right; font-size: 18px; font-weight: 750; font-variant-numeric: tabular-nums; }
+.dlm-percent:empty { display: none; }
+.dlm-facts { display: flex; flex-wrap: wrap; gap: 8px 30px; margin: 0; }
+.dlm-facts dt { font-size: 11.5px; opacity: 0.6; }
+.dlm-facts dd { margin: 0; font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; }
+#downloadsManagerView .is-now .dl-page-meta { margin-top: 2px; }
+#downloadsManagerView .dl-speed-graph { flex: 0 1 260px; width: auto; min-width: 100px; height: 34px; }
+#downloadsManagerView [data-dlm="finished"] .dlm-rows { grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); }
+
+#downloadsPageEmpty { display: flex; flex-direction: column; align-items: center; margin: 8vh auto; text-align: center; }
+#downloadsPageEmpty .download-empty-icon { display: grid; place-items: center; width: 76px; height: 76px; border-radius: 50%; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+#downloadsPageEmpty .download-empty-icon .app-ic { width: 32px; height: 32px; }
+#downloadsPageEmpty h3 { margin: 18px 0 6px; font-size: 19px; }
+#downloadsPageEmpty p { margin: 0 0 18px; font-size: 13.5px; opacity: 0.66; }
+
+/* ---------- A game's page ---------- */
+body.sl-layout :is(.gp-bar, .gp-columns, .gp-about, .gp-about-side) { display: contents; }
+body.sl-layout .gp-bar .ddp-bar-more { display: none; }
+body.sl-layout :is(#gpAchievementsPanel, #gpContentLayout) { margin-bottom: 20px; }
+#gamePageView [hidden] { display: none; }
+body.sl-layout #gpInfo { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+#gpFavBtn, #gpInfoBtn { padding: 6px 12px; border: 0; box-shadow: none; font-size: 18px; }
+#gpInfoBtn { color: var(--accent); }
+#gpStatusText { min-width: 0; max-width: 320px; overflow: hidden; font-size: 13.5px; text-overflow: ellipsis; white-space: nowrap; opacity: 0.7; }
+#gpReadMore { margin-top: 12px; padding: 7px 14px; font-size: 12.5px; }
+#gpScreens { display: flex; gap: 10px; overflow-x: auto; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--text-color) 24%, transparent) transparent; padding-bottom: 8px; }
+#gamePageView button.gp-screen { flex: none; width: clamp(224px, 24cqw, 340px); aspect-ratio: 16 / 9; padding: 0; overflow: hidden; border: 0 !important; border-radius: 10px !important; background: var(--page-soft) !important; box-shadow: none !important; transform: none !important; backdrop-filter: none; }
+.gp-screen img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1); }
+.gp-screen:hover img { transform: scale(1.05); }
+#gamePageView .gp-screen:focus-visible { outline: 3px solid var(--accent) !important; outline-offset: -3px; }
+
+body:not(.sl-layout) #gamePageView { container: game-page / inline-size; }
+#gamePageView .gp-bar { width: fit-content; }
+body:not(.sl-layout) #gpBackBtn { position: static; margin: 0; background: transparent; backdrop-filter: none; }
+#gpBarTitle { overflow: hidden; margin: 0 12px; font-size: 13.5px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+#gamePageView #gpBarPlay { background: var(--accent) !important; color: #fff !important; }
+body:not(.sl-layout) #gamePageView .gp-header { height: clamp(250px, 40vh, 400px); margin: 0; border-radius: 18px 18px 0 0; box-shadow: none; }
+body:not(.sl-layout) #gamePageView .gp-banner { filter: none; }
+body:not(.sl-layout) #gamePageView .gp-header-content { padding: 90px 26px 20px; background: none; }
+/* On its own layer: background plugins frost whatever has a background and touches the window's edge, also while scrolling. */
+body:not(.sl-layout) #gamePageView .gp-header-content::before { content: ''; position: absolute; inset: 0; z-index: -1; background: linear-gradient(to top, rgba(0, 0, 0, 0.86), rgba(0, 0, 0, 0.42) 48%, transparent); }
+body:not(.sl-layout) #gamePageView .gp-header-content { isolation: isolate; }
+body:not(.sl-layout) #gamePageView .gp-title { color: #fff; font-size: clamp(26px, 4.2cqw, 46px); line-height: 1.15; text-wrap: balance; }
+body:not(.sl-layout) #gamePageView .gp-header.is-icon { background: radial-gradient(120% 140% at 50% 0%, color-mix(in srgb, var(--accent) 38%, #14141a), #14141a 72%); }
+body:not(.sl-layout) #gamePageView .is-icon .gp-banner { position: absolute; top: 42%; left: 50%; width: 96px; height: 96px; object-fit: contain; translate: -50% -50%; }
+body:not(.sl-layout) #gamePageView .gp-action-bar { flex-wrap: wrap; gap: 10px; margin: 0 0 18px; padding: 14px 18px; border: 0; border-radius: 0 0 18px 18px; background: var(--page-panel); }
+body:not(.sl-layout) #gamePageView .gp-action-bar > button { min-height: 42px; padding: 0 16px; font-size: 13.5px; }
+body:not(.sl-layout) #gamePageView .gp-action-bar > :is(.gp-play-btn, .gp-stop-btn) { min-height: 46px; padding: 0 36px; font-size: 16px; }
+body:not(.sl-layout) #gamePageView .gp-action-bar > :is(#gpFavBtn, #gpInfoBtn) { width: 42px; padding: 0; font-size: 18px; }
+body:not(.sl-layout) #gpStatusText { margin-left: 6px; }
+
+/* Everything takes the full width. Only the text, which would get lines too long to read, shares it with the facts. */
+body:not(.sl-layout) .gp-columns { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+body:not(.sl-layout) .gp-about { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
+body:not(.sl-layout) .gp-about:has(.gp-about-side > :not([hidden])) { grid-template-columns: minmax(0, 1.5fr) minmax(330px, 1fr); }
+/* A short text does not leave an empty box beside the requirements. */
+body:not(.sl-layout) .gp-about-text { align-self: start; }
+.steam-picture { display: block; max-width: 100%; height: auto; margin-top: 12px; border-radius: 10px; }
+.steam-picture[hidden] { display: none; }
+body:not(.sl-layout) .gp-about-side { position: sticky; top: 46px; align-self: start; display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+body:not(.sl-layout) .gp-about:not(:has(.gp-about-side > :not([hidden]))) .gp-about-side { display: none; }
+.gp-about .ddp-specs col:first-child { width: 96px; }
+body:not(.sl-layout) #gpContentLayout { gap: 18px; }
+body:not(.sl-layout) #gamePageView .gp-expandable { padding: 20px 22px; border: 0 !important; border-radius: 16px; background: var(--page-panel) !important; box-shadow: none !important; }
+body:not(.sl-layout) #gamePageView .gp-expandable-header { margin-bottom: 14px; color: var(--text-color); font-size: 16px; font-weight: 700; }
+body:not(.sl-layout) #gamePageView .gp-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 24px; margin: 0; padding: 16px 22px; border: 0; border-radius: 16px; background: var(--page-panel); }
+body:not(.sl-layout) #gamePageView .gp-stat { display: grid; align-content: start; gap: 3px; padding: 0; background: none; }
+body:not(.sl-layout) #gamePageView .gp-stat-label { font-size: 12.5px; font-weight: 500; letter-spacing: 0; text-transform: none; opacity: 0.64; }
+body:not(.sl-layout) #gamePageView .gp-stat-value { text-align: left; font-size: 15px; }
+body:not(.sl-layout) #gamePageView .gp-stat-bar { grid-column: 1 / -1; }
+body:not(.sl-layout) #gamePageView .gp-achievement-shell { border-radius: 16px; background: var(--page-panel) !important; }
+#gamePageView .gp-achievement-eyebrow { color: var(--text-color); }
+.gp-achievement-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 0 22px; align-content: start; }
+.gp-achievement-list .achievement-row { grid-template-columns: 44px minmax(0, 1fr) auto; border-top: 0; }
+.gp-achievement-list :is(.achievement-icon, .achievement-icon-wrap) { width: 44px; height: 44px; }
+.gp-achievement-list .achievement-empty { grid-column: 1 / -1; }
+
+@container game-page (max-width: 860px) {
+    body:not(.sl-layout) .gp-about:has(.gp-about-side > :not([hidden])) { grid-template-columns: minmax(0, 1fr); }
+    body:not(.sl-layout) .gp-about-side { position: static; }
+    #gpInfo { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* ---------- Library ---------- */
+body:not(.sl-layout) #libraryView > .header { margin-bottom: 16px; }
+body:not(.sl-layout) #topTitle { font-size: 30px; white-space: nowrap; }
+body:not(.sl-layout) #actionButtonsGroup { flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+body:not(.sl-layout) #actionButtonsGroup button.outline:not(:hover):not(:focus-visible) { border-color: transparent; background: color-mix(in srgb, var(--text-color) 5%, transparent); }
+body:not(.sl-layout) #actionButtonsGroup button { padding: 9px 13px; font-size: 12.5px; }
+body:not(.sl-layout) #libraryView > .toolbar { margin-bottom: 20px; padding-bottom: 0; border-bottom: 0; }
+#gameGrid:not(.list-view) .fav-btn:not(.active) { opacity: 0; }
+#gameGrid:not(.list-view) .game-card:is(:hover, :focus-within, :focus) .fav-btn:not(.active) { opacity: 1; color: rgba(255, 255, 255, 0.75); }
+body:not(.sl-layout) #gameGrid:not(.list-view) .game-card:has(> .card-icon) { background: radial-gradient(130% 110% at 50% 0%, color-mix(in srgb, var(--accent) 26%, var(--card-bg)), var(--card-bg) 75%) !important; }
+body:not(.sl-layout) #gameGrid:not(.list-view) .card-icon { width: 88px; height: 88px; object-fit: contain; }
+
+/* The side panels open and close, so what counts is the room the page has, not the window. */
+#achievementsView { container: achievements / inline-size; }
+#downloadsManagerView { container: downloads / inline-size; }
+@container achievements (max-width: 760px) {
+    .ach-overview { grid-template-columns: minmax(0, 1fr); }
+    #achievementsView .achievement-toolbar input { max-width: none; margin-left: 0; }
+}
+@container downloads (max-width: 900px) {
+    #downloadsManagerView [data-dlm="finished"] .dlm-rows { grid-template-columns: minmax(0, 1fr); }
+}
+@container downloads (max-width: 620px) {
+    #downloadsManagerView .dlpage-row.is-now { flex-direction: column; }
+    #downloadsManagerView .is-now .dlpage-cover { width: 100%; height: 150px; }
+    #downloadsManagerView .dlpage-row:not(.is-now) { flex-wrap: wrap; }
+    #downloadsManagerView .dlpage-row:not(.is-now) .dlp-actions { flex-basis: 100%; }
+    #downloadManagerSearch { flex-basis: 100%; margin-left: 0; }
+}
+body:is(.less-animations, .reduce-motion) :is(.achievement-game-card img, .gp-screen img) { transition: none; }
+#achievementRecentList .achievement-state strong { display: none; }
+body:not(.sl-layout) #gamePageView .gp-header.is-icon { height: clamp(210px, 28vh, 280px); }
+.gp-achievement-caret .app-ic { width: 18px; height: 18px; }
+.gp-achievement-caret { display: grid; place-items: center; transform: rotate(90deg); }
+.gp-achievement-shell.is-expanded .gp-achievement-caret { transform: rotate(-90deg); }
+#gpDescContent > :is(br, p:empty, div:empty):first-child, #gpDescContent > br:first-child + br { display: none; }
+#gpDescContent :is(h3, h4) { margin: 20px 0 6px; font-size: 14.5px; }
+#gpDescContent > :first-child { margin-top: 0; }
+#gpDescContent :is(ul, ol) { padding-left: 20px; }
+#gpInfoBtn .app-ic { width: 19px; height: 19px; }
+body:not(.sl-layout) #gpInfo { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px 20px; }
+
+/* ---------- Sections that fold ---------- */
+details { interpolate-size: allow-keywords; }
+details::details-content {
+    height: 0; opacity: 0; overflow: clip;
+    transition: height 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease, content-visibility 0.26s allow-discrete;
+}
+/* The margin leaves room for a button that lifts on hover, and for its focus ring. */
+details[open]::details-content { height: auto; opacity: 1; overflow-clip-margin: 8px; }
+.dl-set-section > summary { transition: margin-bottom 0.26s cubic-bezier(0.22, 1, 0.36, 1), background 0.16s ease; }
+body:is(.less-animations, .reduce-motion) details::details-content { transition: none; }
+
+/* ---------- Info buttons ---------- */
+.info-btn {
+    display: inline-grid !important; place-items: center; flex: none; width: 17px !important; height: 17px !important; min-width: 0 !important; min-height: 0 !important;
+    margin: 0 0 0 7px !important; padding: 0 !important; vertical-align: -1px; border: 1px solid color-mix(in srgb, currentColor 50%, transparent) !important;
+    border-radius: 50% !important; background: none !important; box-shadow: none !important; color: inherit !important; cursor: pointer; transform: none !important;
+}
+body button.info-btn.info-btn:is(:hover, :active, :focus-visible) { transform: none !important; }
+.info-btn::before { content: 'i'; font: 700 11px/1 Georgia, serif; text-transform: none; letter-spacing: 0; }
+.info-btn:is(:hover, :focus-visible, [aria-expanded="true"]) { border-color: var(--accent) !important; background: color-mix(in srgb, var(--accent) 28%, transparent) !important; }
+.info-tip { margin: 0 0 14px; padding: 11px 13px; border-radius: 10px; background: color-mix(in srgb, var(--text-color) 6%, transparent); font-size: 12.5px; line-height: 1.5; }
+.info-tip[hidden] { display: none; }
+.acct-group > .info-tip, .settings-subrows > .info-tip { margin: 0 14px 12px; }
+.info-tip p { margin: 0; }
+.info-tip-place { display: grid; gap: 9px; margin-top: 9px; }
+.info-tip-path { padding: 7px 10px; border-radius: 7px; background: color-mix(in srgb, var(--bg-color) 70%, transparent); font-size: 12px; overflow-wrap: anywhere; user-select: text; }
+.info-tip-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.info-tip-buttons button { padding: 6px 12px; font-size: 12px; }
+.info-tip-word { opacity: 0.75; }
+.info-tip-word:empty { display: none; }
+
+/* ---------- Symbols on buttons ---------- */
+.btn-symbol { display: block; width: 1.1em; height: 1.1em; }
+.btn-symbol svg { display: block; width: 100%; height: 100%; }
+.btn-symbol.filled svg { fill: currentColor; }
+/* Weak on purpose: a rule that hides or places a button still wins. */
+:where(button:has(> .btn-symbol)) { display: inline-grid; place-content: center; }
+button:has(> .btn-symbol) { line-height: 1; text-align: center; }
+.close-x:has(> .btn-symbol) { display: grid; place-content: center; min-width: 38px; min-height: 32px; }
+#socialSidebar .sidebar-toggle-btn { display: grid; place-content: center; flex: none; width: 34px; height: 34px; padding: 0; border-radius: 6px; }
+.nav-arrow, #accountFullscreenButton { display: inline-grid; place-content: center; }
+.nav-arrow .app-ic svg, #accountFullscreenButton .app-ic svg { display: block; }
+#gpBackBtn, #downloadDetailBackButton { display: inline-flex; align-items: center; gap: 9px; }
+
+/* ---------- Scrollbars in rounded windows ---------- */
+/* The bar stops before the rounded corners instead of sticking out of them. */
+.modal-content::-webkit-scrollbar-track { margin-block: 14px; }
+body.glassmorphic-mode .modal-content::-webkit-scrollbar-track { margin-block: 24px; }
+.sail-notify-list::-webkit-scrollbar-track, #dockBody::-webkit-scrollbar-track { margin-block: 4px 12px; }
+
+/* ---------- Download popup, in the corner or in the notifications ---------- */
+#dockHeader .dock-title { flex: 1; }
+#dockMove { display: inline-grid; place-items: center; flex: none; width: 26px; height: 26px; min-height: 0; margin: -4px 0; padding: 0 !important; border-radius: 8px !important; }
+#dockMove .app-ic { width: 14px; height: 14px; }
+#downloadDock.in-notifications {
+    position: static !important; flex: none; width: auto !important; max-width: none !important; max-height: 34vh !important; margin: 8px 8px 0;
+    border-radius: 10px !important; box-shadow: none !important; z-index: auto !important; animation: none !important;
+}
+#notificationCenterBtn.has-downloads::after {
+    content: ''; position: absolute; left: 50%; top: 50%; width: 32px; height: 32px; margin: -16px 0 0 -16px; border-radius: 50%; pointer-events: none;
+    background: conic-gradient(var(--dl-ring) var(--dl-progress, 0%), color-mix(in srgb, var(--dl-ring) 26%, #000 60%) 0);
+    -webkit-mask: radial-gradient(circle, transparent 12px, #000 12.5px); mask: radial-gradient(circle, transparent 12px, #000 12.5px);
+}
+/* Light and on a dark disc, so it can be told from any background picture behind the title bar. */
+#notificationCenterBtn.has-downloads { --dl-ring: color-mix(in srgb, var(--accent) 62%, #fff); color: #fff !important; }
+#notificationCenterBtn.has-downloads::before {
+    content: ''; position: absolute; left: 50%; top: 50%; z-index: -1; width: 32px; height: 32px; margin: -16px 0 0 -16px; border-radius: 50%; pointer-events: none;
+    background: rgba(0, 0, 0, 0.55); box-shadow: 0 0 9px color-mix(in srgb, var(--accent) 75%, transparent);
+}
+
+#discordTokenRow { flex-wrap: wrap; }
+#discordFriendsStatus { flex: 1 0 100%; margin: 0; padding: 0; }
+#discordFriendsStatus:empty { display: none; }

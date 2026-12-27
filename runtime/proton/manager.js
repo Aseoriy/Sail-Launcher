@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const native = require('../native/protocol');
 const { fileIdentity, identityMatches } = require('../../security/capabilityStore');
 const { validateWindowsExecutable } = require('./executable');
+const { withModOverrides } = require('../mods/wineDlls');
 const wine = require('./wine');
 
 // A Steam game started outside Steam still needs its own app ID: with umu's generic "umu-default" the game runs as
@@ -273,7 +274,10 @@ class ProtonManager {
         const argv = native.validateArgv(details.argv || []), runtime = this.runtime(details.linuxRuntime?.runtimeId);
         const backend = wine.runtimeBackend(runtime);
         if (backend !== details.linuxRuntime.backend) throw Error('The approved compatibility backend does not match this version.');
-        const dllOverrides = require('./environment').validateDllOverrides(details.linuxRuntime.dllOverrides);
+        const { validateDllOverrides } = require('./environment');
+        const dllOverrides = validateDllOverrides(details.linuxRuntime.dllOverrides);
+        // Mods that Sail put in the game bring files that Wine only uses when it is told to.
+        const gameOverrides = activity === 'game' ? validateDllOverrides(withModOverrides(dllOverrides, target.realPath)) : dllOverrides;
         if (backend === 'wine' && argv.length > 127) throw native.nativeError('SAIL_NATIVE_ARGUMENTS', 'Wine accepts at most 127 literal game arguments alongside the executable.');
         if (backend === 'wine' && activity === 'preparation') throw Error('Separate Wine environment preparation remains unavailable.');
         const initializer = activity === 'preparation' ? this.preparationExecutable(runtime) : null;
@@ -310,14 +314,14 @@ class ProtonManager {
                 executablePath: runtime.winePath, executableIdentity: runtime.wineIdentity,
                 workingDirectory: step ? step.cwd.realPath : cwd.realPath, workingDirectoryIdentity: step ? step.cwd : cwd,
                 wineEnvironment: { activity, prefix, root: runtime.wineRoot, loader: runtime.loaderPath, server: runtime.serverPath,
-                    ...(dllOverrides && !step ? { dllOverrides } : {}) },
+                    ...(gameOverrides && !step ? { dllOverrides: gameOverrides } : {}) },
                 ...(activity === 'game' ? { gameTracking: require('./tracking').validateGameTracking({ backend: 'wine', target, prefix,
                     protonRoot: runtime.wineRoot, loaders: runtime.loaders }) } : {}),
                 argv: [step ? step.executable.realPath : target.realPath, ...(step ? step.argv : argv)]
             };
             return { executablePath: runtime.umuPath, executableIdentity: runtime.umuIdentity,
                 workingDirectory: step ? step.cwd.realPath : cwd.realPath, workingDirectoryIdentity: step ? step.cwd : cwd,
-                umuEnvironment: { activity, prefix, proton: runtime.protonRoot, ...(dllOverrides && !step ? { dllOverrides } : {}),
+                umuEnvironment: { activity, prefix, proton: runtime.protonRoot, ...(gameOverrides && !step ? { dllOverrides: gameOverrides } : {}),
                     ...(gameId !== 'umu-default' ? { gameId } : {}) },
                 ...(activity === 'game' ? { gameTracking: require('./tracking').validateGameTracking({ target, prefix, protonRoot: runtime.protonRoot }) } : {}),
                 argv: initializer ? [initializer.realPath, '--init'] : ['--config', config] };

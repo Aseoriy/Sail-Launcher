@@ -1,10 +1,11 @@
 {
     "id": "aseoriy.dusk-layout",
     "name": "Dusk",
-    "version": "1.0.1",
+    "version": "1.0.3",
     "author": "Aseoriy",
     "description": "A calm, warm dark layout: page tabs up in the title bar, soft rounded covers, a recently played row and a clean game page with a big cover banner.",
     "type": "layout",
+    "icon": "palette",
     "requires": {
         "aseoriy.library-layouts": {
             "version": "^2.2.0",
@@ -24,19 +25,23 @@
             "options": [
                 {
                     "value": "peach",
-                    "label": "Peach"
+                    "label": "Peach",
+                    "color": "#e8a27c"
                 },
                 {
                     "value": "sage",
-                    "label": "Sage"
+                    "label": "Sage",
+                    "color": "#8fb996"
                 },
                 {
                     "value": "sky",
-                    "label": "Sky"
+                    "label": "Sky",
+                    "color": "#7aa8e0"
                 },
                 {
                     "value": "rose",
-                    "label": "Rose"
+                    "label": "Rose",
+                    "color": "#e08aa3"
                 }
             ]
         },

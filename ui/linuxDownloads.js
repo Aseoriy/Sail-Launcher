@@ -101,7 +101,7 @@ function installLinuxDownloads({ document, ipc, invoke, ready, onChanged, notice
     ready.then(support => {
         available = support.platform === 'linux' && support.features.downloads.available;
         document.getElementById('linuxArchiveImportControls').style.display = available ? 'flex' : 'none';
-        imports.hidden = !available; document.getElementById('linuxDownloadHint').hidden = !available; document.getElementById('linuxArchiveGameName').hidden = !available;
+        imports.hidden = !available; document.getElementById('linuxArchiveGameName').hidden = !available;
         if (available) refresh().catch(error => notice(error.message));
     });
     return { refresh, showGame(gameId) { visibleGame = String(gameId); render(); refresh().catch(error => notice(error.message)); },

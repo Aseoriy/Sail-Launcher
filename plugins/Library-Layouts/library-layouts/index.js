@@ -81,6 +81,7 @@ module.exports = function (SailAPI, context) {
         for (const d of paths) { const p = document.createElementNS('http://www.w3.org/2000/svg', 'path'); p.setAttribute('d', d); node.append(p); }
         return node;
     };
+    const collator = new Intl.Collator(undefined, { sensitivity: 'base' }); // many times faster than localeCompare
     const frame = fn => { let queued = 0; return () => { if (queued) return; queued = requestAnimationFrame(() => { queued = 0; fn(); }); }; };
     // Sail 6.0.1 draws its own right-click menu; older versions get the system one. Works from the id, since indexes move.
     function gameMenu(id, event) {
@@ -93,7 +94,10 @@ module.exports = function (SailAPI, context) {
     function setChildren(parent, nodes) {
         const current = parent.children;
         if (current.length === nodes.length && nodes.every((node, index) => current[index] === node)) return;
-        parent.replaceChildren(...nodes);
+        // Only what moved is moved: a row that stays where it is keeps the keyboard focus.
+        const wanted = new Set(nodes);
+        for (const node of Array.from(current)) if (!wanted.has(node)) node.remove();
+        nodes.forEach((node, index) => { if (current[index] !== node) parent.insertBefore(node, current[index] || null); });
     }
 
     // ---- Layout packs ------------------------------------------------------------------------
@@ -180,13 +184,22 @@ module.exports = function (SailAPI, context) {
         // Friends & Chat: the built-in pack keeps the choice in its settings; an installed pack's choice lasts the session.
         let friendsShown = config.friendsPanel !== 'hidden';
         friends = {
-            shown: () => friendsShown,
+            shown: () => friendsShown && !sailHidesFriends(),
             toggle() {
+                // Hidden in Sail's own settings: showing it here means turning Sail's switch on too.
+                if (sailHidesFriends()) {
+                    const own = document.getElementById('showSocialSidebarToggle');
+                    if (own && !own.checked) { own.checked = true; own.dispatchEvent(new Event('change', { bubbles: true })); }
+                    if (friendsShown) return;
+                }
                 if (pack.builtIn) { prefs.set('friends', !friendsShown); return; }
                 friendsShown = !friendsShown;
                 ensureClasses();
             }
         };
+        const sailHidesFriends = () => { const panel = document.getElementById('socialSidebar'); return !panel || panel.style.display === 'none'; };
+        // Showing or hiding the friends panel is one class; the rest of the layout stays as it is.
+        function showFriends(on) { friendsShown = on; ensureClasses(); }
         const classes = () => ['sl-layout', scopeClass, ...options.classes,
             config.titleBar && 'sl-has-titlebar', config.titleBar && config.titleBar.rows === 2 && 'sl-bar-2', config.titleBar && config.titleBar.sailButtons === 'shown' && 'sl-keep-buttons',
             config.gameList && 'sl-has-list', config.home && config.home.covers === 'portrait' && 'sl-portrait',
@@ -310,7 +323,9 @@ module.exports = function (SailAPI, context) {
             const refresh = frame(() => { for (const part of parts) part(); });
             // Sail swaps views a moment after it announces a move, so look again once that has finished.
             let settle = 0;
-            const afterNavigate = () => { refresh(); clearTimeout(settle); settle = setTimeout(refresh, 220); };
+            // Sail 6.2 and newer only announce it once the new page is in place, so one look is enough there.
+            const placed = !!(window.SailMotion && typeof window.SailMotion.whenPlaced === 'function');
+            const afterNavigate = () => { refresh(); if (placed) return; clearTimeout(settle); settle = setTimeout(refresh, 220); };
             undo.push(() => clearTimeout(settle));
             undo.push(SailAPI.onLibraryChange(refresh));
             undo.push(SailAPI.onNavigate(afterNavigate));
@@ -320,13 +335,17 @@ module.exports = function (SailAPI, context) {
             while (undo.length) { try { undo.pop()(); } catch (e) { console.error('[Library Layouts]', e); } }
             friends = { shown: () => true, toggle() {} };
         }
-        return { mount, unmount, ensureClasses };
+        return { mount, unmount, ensureClasses, showFriends };
     }
 
     function buildGameList({ filter: showFilter = true, search: showSearch = true } = {}) {
         const search = el('input', { class: 'sl-search', type: 'text', placeholder: L.search, 'aria-label': 'Search games', spellcheck: 'false' });
         const home = el('button', { type: 'button', class: 'sl-home' }, [svg(['M3 11l9-8 9 8', 'M5 10v10h5v-6h4v6h5V10'], 15), L.home]);
-        home.addEventListener('click', () => SailAPI.showTab('library'));
+        home.addEventListener('click', () => {
+            SailAPI.showTab('library');
+            // Sail's own "All Games" is not on screen here, so Home is also the way out of a folder.
+            if (document.querySelector('#customSectionsList .section-item.active') && typeof window.resetLibraryFilters === 'function') window.resetLibraryFilters();
+        });
         const view = el('button', { type: 'button', class: 'sl-viewtoggle', title: 'Switch between cover grid and list', 'aria-label': 'Switch between cover grid and list' }, [svg(['M4 4h7v7H4z', 'M13 4h7v7h-7z', 'M4 13h7v7H4z', 'M13 13h7v7h-7z'], 14)]);
         view.addEventListener('click', () => { const toggle = document.getElementById('viewToggleBtn'); if (toggle) toggle.click(); });
         const filter = el('select', { class: 'sl-filter', 'aria-label': 'Show in the list' }, [['all', 'All games'], ['favorites', 'Favorites'], ['recent', 'Recently played'], ['never', 'Never played']].map(([value, label]) => el('option', { value, text: label })));
@@ -367,7 +386,6 @@ module.exports = function (SailAPI, context) {
             item.classList.toggle('is-running', !!game.isRunning);
             if (game.isRunning && !entry.state) { entry.state = el('span', { class: 'sl-state', text: 'Running' }); item.append(entry.state); }
             else if (!game.isRunning && entry.state) { entry.state.remove(); entry.state = null; }
-            entry.seen = true;
             return item;
         }
         function group(title, games, activeId) {
@@ -393,16 +411,16 @@ module.exports = function (SailAPI, context) {
         function render() {
             const query = search.value.trim().toLowerCase();
             const activeId = SailAPI.getActiveGameId();
-            const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-            const all = SailAPI.getGames().filter(game => !query || game.name.toLowerCase().includes(query)).sort(byName);
-            for (const entry of rows.values()) entry.seen = false;
+            const byName = (a, b) => collator.compare(a.name, b.name);
+            const games = SailAPI.getGames();
+            const all = games.filter(game => !query || game.name.toLowerCase().includes(query)).sort(byName);
             let nodes;
             if (filter.value === 'favorites') nodes = group('Favorites', all.filter(game => game.isFavorite), activeId);
             else if (filter.value === 'recent') nodes = group('Recently played', all.filter(game => game.lastPlayed).sort((a, b) => b.lastPlayed - a.lastPlayed), activeId);
             else if (filter.value === 'never') nodes = group('Never played', all.filter(game => !game.playtime && !game.lastPlayed), activeId);
             else nodes = [...group('Favorites', all.filter(game => game.isFavorite), activeId), ...group('Games', all.filter(game => !game.isFavorite), activeId)];
-            // Games that were removed (or filtered out) let go of their rows.
-            for (const [id, entry] of rows) if (!entry.seen) rows.delete(id);
+            // Games that were removed let go of their rows; ones only filtered out keep theirs for when they come back.
+            if (rows.size) { const ids = new Set(games.map(game => game.id)); for (const id of rows.keys()) if (!ids.has(id)) rows.delete(id); }
             if (!nodes.length) {
                 const text = query ? 'No games match.' : 'Nothing here yet.';
                 if (!empty) empty = el('div', { class: 'sl-empty' });
@@ -439,6 +457,9 @@ module.exports = function (SailAPI, context) {
         const SEP = { sep: true };
         const viaButton = (label, id) => item(label, () => { const target = findButton(id); if (target) target.click(); }, { disabled: !findButton(id) });
         const viaId = (label, id) => item(label, () => { const target = document.getElementById(id); if (target) target.click(); }, { disabled: !document.getElementById(id) });
+        // Buttons of plugins placed in Sail's header, menu or page: the bar replaces those places, so they are listed here.
+        const pluginButtons = () => Array.from(document.querySelectorAll('button[data-btn-id^="plugin:"]')).filter(node => !node.closest('.sl-menu') && !node.getClientRects().length)
+            .map(node => item(`${(node.title || node.textContent).trim()}…`, () => node.click()));
         const call = (label, name, run, extra = {}) => item(label, run, { disabled: typeof window[name] !== 'function', ...extra });
         const text = id => { const node = document.getElementById(id); return node ? node.textContent.trim() : ''; };
 
@@ -453,7 +474,7 @@ module.exports = function (SailAPI, context) {
             { label: 'Sail', items: () => [
                 call('Account & Profiles…', 'openAccountModal', () => window.openAccountModal()), SEP,
                 viaId('Check for Sail Updates…', 'checkUpdateBtn'), SEP,
-                viaButton('Settings', 'settings'), viaButton('Plugins', 'plugins'), item('Library Layouts…', () => { const handle = entryRef(); if (handle) handle.open(); }),
+                viaButton('Settings', 'settings'), viaButton('Plugins', 'plugins'), ...pluginButtons(), item('Library Layouts…', () => { const handle = entryRef(); if (handle) handle.open(); }),
                 ...(!pack.builtIn && pack.openSettings ? [item(`${pack.name} options…`, () => pack.openSettings())] : []), SEP,
                 viaButton('Exit', 'exit')] },
             { label: 'View', items: () => [
@@ -466,7 +487,7 @@ module.exports = function (SailAPI, context) {
                 viaButton('Add a Game…', 'addGame'), viaButton('Select Games', 'selectMode'), SEP,
                 viaButton('Surprise Me', 'surpriseMe')] },
             { label: 'Help', items: () => [
-                viaButton('System Specs', 'systemSpecs'), viaId('Supporters', 'supportersBtn'), SEP,
+                viaButton('System Specs', 'systemSpecs'), SEP,
                 { note: true, label: `Sail Launcher ${text('tbVersion')}`.trim() }] }
         ];
         // The profile button's own dropdown, laid out like Steam's account menu.
@@ -597,7 +618,17 @@ module.exports = function (SailAPI, context) {
         nav.append(more);
         document.body.append(menu);
         let hidden = [];
+        // Fitting measures the bar again and again, so it is only done when something it depends on changed.
+        let fitted = '';
         function fit() {
+            const active = nav.querySelector('.active-tab');
+            // The width it ended up with counts too: the account name next to it can arrive later.
+            const state = () => [titleBar.clientWidth, titleBar.childElementCount, active ? active.id : '', nav.textContent, nav.clientWidth].join('|');
+            if (state() === fitted) return;
+            shrink();
+            fitted = state();
+        }
+        function shrink() {
             menu.hidden = true;
             const tabs = Array.from(nav.querySelectorAll('.sidebar-page-link'));
             tabs.forEach(tab => tab.classList.remove('sl-tab-off'));
@@ -838,8 +869,15 @@ module.exports = function (SailAPI, context) {
             const side = el('aside', { class: 'sl-pf-side' }, cards);
 
             const scroll = page.scrollTop;
+            const had = page.contains(document.activeElement) ? document.activeElement : null;
             page.replaceChildren(hero, stats, el('div', { class: 'sl-pf-cols' }, [main, side]));
             page.scrollTop = scroll;
+            // The page is drawn again when account details arrive: the keyboard stays on the same button.
+            if (had) {
+                const same = Array.from(page.querySelectorAll('button')).filter(node => node.className === had.className);
+                const next = same.find(node => node.textContent === had.textContent) || same[0];
+                if (next) next.focus({ preventScroll: true });
+            }
         }
         function update() { if (isOpen) render(); }
         function openPage() {
@@ -895,7 +933,7 @@ module.exports = function (SailAPI, context) {
         const PAGES = [
             { id: 'general', label: L.pageGeneral, parts: ['perGameAdminToggle', 'highPriorityToggle', 'launchArgsInput', 'companionAppInput', 'preLaunchInput', 'postLaunchInput'], save: true },
             { id: 'compat', label: L.pageCompat, parts: ['nativeLaunchFields', 'protonSetupPanel', 'linuxDownloadedGamePanel', 'protonInstallationPanel', 'protonLaunchLogPanel'], save: true },
-            { id: 'saves', label: L.pageSaves, parts: ['protonSavesPanel', 'manualGameConfigSyncSection', 'saveVersionSection'] },
+            { id: 'saves', label: L.pageSaves, parts: ['protonSavesPanel', 'manualGameConfigSyncSection', 'saveVersionSection', 'cloudSaveVersionSection'] },
             { id: 'files', label: L.pageFiles, parts: ['browseLocalFilesBtn', 'backupGameBtn', 'uninstallGameSection'] },
             { id: 'library', label: L.pageLibrary, parts: ['editFromPageBtn'] }
         ];
@@ -1121,34 +1159,58 @@ module.exports = function (SailAPI, context) {
     // Swaps the home grid's wide Steam banners for tall covers. A tall image is only used once it has loaded, so a game
     // Steam has no tall art for keeps its wide one. A wide cover you picked yourself is only replaced by a tall cover you
     // also picked (Sail 6.1.1+, Manage Game -> Tall cover), never by Steam's. Puts them back afterwards.
+    const loadedCovers = new Map(); // tall cover -> whether it exists; kept when the layout is put up again
     function coverSwapper() {
         const isSteamArt = url => /^https:\/\/[^/]*steamstatic\.com\//.test(url);
         const tallFor = (game, current) => {
             const tall = SailAPI.getCover(game.id, 'portrait');
             return tall && (isSteamArt(current) || !isSteamArt(tall)) ? tall : '';
         };
-        const known = new Map();
+        const known = loadedCovers;
+        const wantedUrl = new WeakMap();
+        // Only covers near the screen are fetched, like Sail's own; the rest follow while scrolling.
+        const nearby = new IntersectionObserver(entries => {
+            for (const { target, isIntersecting } of entries) {
+                if (!isIntersecting) continue;
+                nearby.unobserve(target);
+                const image = target.querySelector('img.card-banner');
+                if (image && image.dataset.slState === 'waiting') load(image, wantedUrl.get(image));
+            }
+        }, { scrollMargin: '600px' }); // the grid scrolls inside the page, which rootMargin does not reach
+        function swap(image, url) {
+            if (!image.dataset.slOriginal) image.dataset.slOriginal = image.getAttribute('src') || '';
+            image.dataset.slState = 'tall';
+            image.src = url;
+        }
+        function load(image, url) {
+            image.dataset.slState = 'probing';
+            const probe = new Image();
+            const current = () => image.dataset.slState === 'probing' && wantedUrl.get(image) === url;
+            probe.onload = () => { known.set(url, true); if (image.isConnected && current()) swap(image, url); };
+            probe.onerror = () => {
+                // Offline says nothing about the picture, so it is asked for again next time.
+                if (navigator.onLine) known.set(url, false);
+                if (current()) { image.dataset.slState = 'wide'; if (!navigator.onLine) wantedUrl.delete(image); }
+            };
+            probe.src = url;
+        }
         function apply() {
             const games = SailAPI.getGames();
             for (const card of document.querySelectorAll('#gameGrid .game-card')) {
                 const image = card.querySelector('img.card-banner');
                 const game = games[Number(card.dataset.masterIndex)];
-                if (!image || !game || image.dataset.slState) continue;
-                const url = tallFor(game, image.getAttribute('src') || '');
-                if (!url) { image.dataset.slState = 'kept'; continue; }
-                if (known.get(url) === true) { image.dataset.slOriginal = image.getAttribute('src') || ''; image.dataset.slState = 'tall'; image.src = url; continue; }
-                if (known.get(url) === false) { image.dataset.slState = 'wide'; continue; }
-                image.dataset.slState = 'probing';
-                const probe = new Image();
-                probe.onload = () => {
-                    known.set(url, true);
-                    if (!image.isConnected || image.dataset.slState !== 'probing') return;
-                    image.dataset.slOriginal = image.getAttribute('src') || '';
-                    image.dataset.slState = 'tall';
-                    image.src = url;
-                };
-                probe.onerror = () => { known.set(url, false); if (image.dataset.slState === 'probing') image.dataset.slState = 'wide'; };
-                probe.src = url;
+                if (!image || !game) continue;
+                const url = tallFor(game, image.dataset.slOriginal || image.getAttribute('src') || '');
+                // Already dealt with, unless Sail has found another tall cover since.
+                if (image.dataset.slState && wantedUrl.get(image) === url) {
+                    if (image.dataset.slState === 'waiting') nearby.observe(card); // the picture can be in a new card by now
+                    continue;
+                }
+                wantedUrl.set(image, url);
+                if (!url) { if (image.dataset.slState !== 'tall') image.dataset.slState = 'kept'; continue; }
+                if (known.get(url) === true) swap(image, url);
+                else if (known.get(url) === false) { if (image.dataset.slState !== 'tall') image.dataset.slState = 'wide'; }
+                else { image.dataset.slState = 'waiting'; nearby.observe(card); }
             }
         }
         function restore() {
@@ -1158,7 +1220,7 @@ module.exports = function (SailAPI, context) {
                 delete image.dataset.slState;
             }
         }
-        return { apply, destroy() { restore(); } };
+        return { apply, destroy() { nearby.disconnect(); restore(); } };
     }
 
     // ---- Controller -------------------------------------------------------------------------
@@ -1237,6 +1299,11 @@ module.exports = function (SailAPI, context) {
         // Picking another layout while the folder is showing keeps that choice when developer mode is turned off.
         if (id === 'layout' && prefs.get('layout') !== 'dev') devReturn = null;
         const current = controller.current();
+        if (id === 'friends' && current && current.pack.builtIn) {
+            current.layout.showFriends(prefs.get('friends') !== false);
+            shownSignature = packSignature(current.pack);
+            return;
+        }
         if (id === 'layout' || current && current.pack.builtIn) applyLayout();
     });
     // Packs installed, removed, switched on or off, or their options changed.

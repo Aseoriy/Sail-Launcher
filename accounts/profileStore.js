@@ -482,6 +482,44 @@ function mergePortableGames(localGames, remoteGames, options = {}) {
     return merged;
 }
 
+/**
+ * The same profile can have one id here and another in the cloud: uploads match by name (reconcilePortableIdentities).
+ * Gives what comes from the cloud the ids it has on this PC, or an import would add every such profile once more.
+ */
+function adoptLocalIdentities(remote, localProfiles) {
+    const artifact = clone(remote);
+    const adopted = new Set();
+    const match = (rows, locals) => {
+        const taken = new Set(rows.map(row => row.id));
+        const ids = new Map();
+        for (const row of rows) {
+            if (locals.some(item => item.id === row.id)) continue;
+            const same = locals.find(item => item.name === row.name && !taken.has(item.id));
+            if (!same) continue;
+            taken.add(same.id);
+            ids.set(row.id, same.id);
+        }
+        return ids;
+    };
+    const profileIds = match(artifact.profiles, localProfiles);
+    for (const profile of artifact.profiles) {
+        const localId = profileIds.get(profile.id);
+        const local = localProfiles.find(item => item.id === (localId || profile.id));
+        if (!local) continue;
+        for (const key of ['libraries', 'presets']) {
+            const rows = artifact[key].filter(row => row.profileId === profile.id);
+            const ids = localId ? match(rows, local[key]) : new Map();
+            for (const row of rows) {
+                row.id = ids.get(row.id) || row.id;
+                row.profileId = local.id;
+            }
+        }
+        if (localId) adopted.add(localId);
+        profile.id = local.id;
+    }
+    return { artifact, adopted };
+}
+
 function defaultState() {
     const now = new Date().toISOString();
     const profileId = makeId();
@@ -575,6 +613,8 @@ class ProfileStore {
         this.capabilityStore = null;
         this.assertMutationAllowed = typeof options.assertMutationAllowed === 'function' ? options.assertMutationAllowed : null;
         this.libraryDocuments = new Map();
+        // Written since the last successful verification.
+        this.portableCheckDue = false;
     }
 
     // Read-only view of a library file. Library writes replace the file, so its identity, size and
@@ -595,9 +635,10 @@ class ProfileStore {
     atomicWrite(destination, value) {
         // Most saves change one file (a favorite, a setting); leave the others alone instead of rewriting and syncing them.
         try {
-            if (fs.readFileSync(destination, 'utf8') === `${JSON.stringify(value, null, 2)}\n`) return;
+            if (fs.readFileSync(destination, 'utf8') === `${JSON.stringify(value, null, 2)}\n`) return false;
         } catch (_) { /* Not written yet, or unreadable: write it. */ }
         durableWriteJson(destination, value);
+        return true;
     }
 
     libraryPath(profileId, libraryId, root = this.root) {
@@ -1264,8 +1305,8 @@ class ProfileStore {
         this.assertMutationAllowed?.({ type: 'capture', scope: this.activeScope(),
             currentGameIds: fsExtra.readJsonSync(this.libraryPath(profile.id, libraryMeta.id)).library.games.map(game => String(game.id)),
             gameIds: projected.artifact.libraries[0].games.map(game => String(game.id)) });
-        this.atomicWrite(this.libraryPath(profile.id, libraryMeta.id), { schemaVersion: PROFILE_SCHEMA_VERSION, library: projected.artifact.libraries[0] });
-        this.atomicWrite(this.presetPath(profile.id, presetMeta.id), { schemaVersion: PROFILE_SCHEMA_VERSION, preset: projected.artifact.presets[0] });
+        if (this.atomicWrite(this.libraryPath(profile.id, libraryMeta.id), { schemaVersion: PROFILE_SCHEMA_VERSION, library: projected.artifact.libraries[0] })) this.portableCheckDue = true;
+        if (this.atomicWrite(this.presetPath(profile.id, presetMeta.id), { schemaVersion: PROFILE_SCHEMA_VERSION, preset: projected.artifact.presets[0] })) this.portableCheckDue = true;
         const existingOverlay = this.readOverlay(profile.id, libraryMeta.id);
         const projectedOverlay = extractDeviceOverlay(snapshot, projected.artifact);
         const capturedGames = clone(projectedOverlay.games);
@@ -1291,7 +1332,11 @@ class ProfileStore {
         libraryMeta.updatedAt = profile.updatedAt;
         presetMeta.updatedAt = profile.updatedAt;
         this.saveState();
-        this.verifyPortableStore();
+        // Files this save left alone were verified when they were written. A check that failed stays due.
+        if (this.portableCheckDue) {
+            this.verifyPortableStore();
+            this.portableCheckDue = false;
+        }
         return {
             saved: true,
             state: this.getState(),
@@ -1474,8 +1519,9 @@ class ProfileStore {
     mergeControlPlane(remoteInput = {}) {
         this.ensureReady();
         const admitted = admitPortableArtifact(remoteInput, { kindHint: 'control-plane' });
-        let remote = admitted.artifact;
-        if (remote.kind !== 'control-plane') fail('SAIL_PORTABLE_KIND_MISMATCH', 'A control-plane artifact is required.');
+        if (admitted.artifact.kind !== 'control-plane') fail('SAIL_PORTABLE_KIND_MISMATCH', 'A control-plane artifact is required.');
+        const { artifact: known, adopted } = adoptLocalIdentities(admitted.artifact, this.state.profiles);
+        let remote = known;
         for (const library of remote.libraries) this.assertMutationAllowed?.({ type: 'replace-library',
             scope: { profileId: library.profileId, libraryId: library.id } });
         const metadataOnlyProfiles = new Set(remote.presets
@@ -1504,7 +1550,9 @@ class ProfileStore {
             const metadataOnly = metadataOnlyProfiles.has(remoteProfile.id);
             const localUpdated = Date.parse(profile.updatedAt || 0) || 0;
             const remoteUpdated = Date.parse(remoteProfile.updatedAt || remote.exportedAt || 0) || 0;
-            const applyRemote = profile.updatedAt === remoteProfile.updatedAt || profile.conflictMode !== 'local' && remoteUpdated >= localUpdated;
+            // A profile of the same name without any games, as on a new PC, has nothing to keep.
+            const blank = adopted.has(profile.id) && profile.libraries.every(item => !fsExtra.readJsonSync(this.libraryPath(profile.id, item.id)).library.games.length);
+            const applyRemote = profile.updatedAt === remoteProfile.updatedAt || profile.conflictMode !== 'local' && (blank || remoteUpdated >= localUpdated);
             if (applyRemote) {
                 profile.name = remoteProfile.name;
                 profile.conflictMode = remoteProfile.conflictMode;
@@ -1523,17 +1571,20 @@ class ProfileStore {
                         overlay.warnings[game.id] = { kind: 'remote-metadata', localSetupRequired: true };
                     }
                     this.atomicWrite(this.overlayPath(profile.id, library.id), overlay);
-                } else if (applyRemote) {
+                } else if (applyRemote || adopted.has(profile.id)) {
                     const existingDocument = fsExtra.readJsonSync(this.libraryPath(profile.id, library.id));
-                    const mergedLibrary = {
+                    // Matched by name with newer data here: this PC's side wins, and games only the cloud has are added.
+                    const mergedLibrary = applyRemote ? {
                         ...clone(remoteLibrary),
                         games: mergePortableGames(existingDocument.library.games, remoteLibrary.games, {
                             preserveLocalConfigSyncEntries: metadataOnly
                         })
-                    };
+                    } : { ...existingDocument.library, games: mergePortableGames(remoteLibrary.games, existingDocument.library.games) };
                     this.atomicWrite(this.libraryPath(profile.id, library.id), { schemaVersion: PROFILE_SCHEMA_VERSION, library: mergedLibrary });
-                    library.name = remoteLibrary.name;
-                    library.updatedAt = remoteLibrary.updatedAt || remote.exportedAt;
+                    if (applyRemote) {
+                        library.name = remoteLibrary.name;
+                        library.updatedAt = remoteLibrary.updatedAt || remote.exportedAt;
+                    }
                     const overlay = this.readOverlay(profile.id, library.id);
                     for (const game of remoteLibrary.games) {
                         if (!existingDocument.library.games.some(localGame => localGame.id === game.id)) {

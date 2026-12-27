@@ -1,0 +1,486 @@
+/* The Workshop page: choosing a game, finding mods, one mod, and the mods that are installed.
+   It shares the search box, cards and detail page of Game Downloads (downloadsPage.css). Text never sits directly on
+   the window background, which can be any picture. Buttons need the id and !important because the glass and outline
+   modes restyle every button that way. */
+
+#workshopView [hidden] { display: none !important; }
+#workshopView { container: mods / inline-size; }
+.mods-panel { display: flex; flex-direction: column; width: 100%; min-width: 0; padding-bottom: 24px; box-sizing: border-box; }
+#workshopView button { transform: none !important; }
+#workshopView button:focus-visible, .mod-card:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 72%, #fff); outline-offset: 2px; }
+
+/* ---------- The bar with the search box ---------- */
+.mods-bar {
+    position: sticky;
+    top: -22px; /* 8px from the edge: the page has 30px of padding */
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 12px;
+    margin-bottom: 18px;
+    padding: 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 16px;
+    background: linear-gradient(var(--card-bg), var(--card-bg)), var(--bg-color);
+    box-shadow: 0 14px 34px -20px rgba(0, 0, 0, 0.75);
+}
+.mods-search { flex: 1 1 260px; min-width: 0; padding: 2px 4px 2px 14px; }
+#workshopView .mods-search input {
+    flex: 1;
+    min-width: 0;
+    height: 38px;
+    padding: 0 4px !important;
+    border: 0 !important;
+    outline: none;
+    background: transparent !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    transform: none !important;
+    color: var(--text-color);
+    font-size: 14.5px;
+}
+#workshopView .mods-search button { display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border-color: transparent !important; }
+.mods-search button .app-ic { width: 13px; height: 13px; }
+.mods-bar-note { padding: 0 8px; font-size: 13px; opacity: 0.72; }
+#workshopView .mods-bar select { flex: 0 1 auto; width: auto; max-width: 200px; height: 36px; padding: 0 10px; border-radius: 10px !important; font-size: 13px; transform: none !important; }
+.mods-filters { display: flex; flex-wrap: wrap; gap: 8px; }
+.mods-filters:not(:has(:not([hidden]))) { display: none; }
+#workshopView .mods-filter-button { height: 36px; padding: 0 13px; border-radius: 10px !important; font-size: 13px; }
+#workshopView .mods-filter-button:not([hidden]) { display: inline-flex; align-items: center; gap: 8px; }
+#workshopView .mods-filter-button[aria-expanded="true"] { background: color-mix(in srgb, var(--accent) 20%, transparent) !important; }
+.mods-filter-button .mods-count { background: var(--accent); color: #fff; }
+.mods-filter-panel { display: grid; flex: 1 0 100%; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); align-items: end; gap: 10px; box-sizing: border-box; padding: 4px 4px 2px; }
+.mods-filter-panel[hidden] { display: none; }
+.mods-bar:has(.mods-filter-panel:not([hidden])) { position: static; } /* open, it would cover the mods */
+.mods-filter { display: grid; gap: 5px; min-width: 0; margin: 0; }
+.mods-filter > span { font-size: 12px; opacity: 0.72; }
+#workshopView .mods-bar .mods-filter select { width: 100%; max-width: none; margin: 0; }
+#workshopView .mods-bar .mods-filter.is-set select { border-color: color-mix(in srgb, var(--accent) 75%, transparent) !important; }
+#workshopView .mods-filter-clear { height: 36px; border-radius: 10px !important; font-size: 13px; }
+#workshopView .mods-filter-clear:not([hidden]) { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.mods-sources { display: flex; flex-wrap: wrap; gap: 6px; }
+#workshopView .dl-source {
+    display: inline-flex;
+    align-items: center;
+    height: 36px;
+    padding: 0 14px;
+    border-color: transparent !important;
+    border-radius: 10px !important;
+    font-size: 13px;
+    font-weight: 600;
+    opacity: 0.72;
+    transition: background-color 0.18s ease, border-color 0.18s ease, opacity 0.18s ease;
+}
+#workshopView .dl-source:hover { opacity: 1; }
+#workshopView .dl-source[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--accent) 18%, transparent) !important;
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent) !important;
+    opacity: 1;
+}
+.mods-bar-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+#workshopView .mods-bar-actions button, #workshopView .mods-main-button, #workshopView .empty-line button {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 10px !important;
+    font-size: 13px;
+    white-space: nowrap;
+}
+#workshopView .mods-main-button { background: var(--accent) !important; border: 1px solid transparent !important; box-shadow: none !important; color: #fff !important; font-weight: 650; }
+#workshopView .mods-main-button:hover:not(:disabled) { filter: brightness(1.1); }
+#workshopView button:disabled { cursor: default; opacity: 0.5; }
+.mods-bar button .app-ic, .mods-main-button .app-ic, .empty-line button .app-ic { width: 14px; height: 14px; }
+
+/* ---------- Choosing a game ---------- */
+#workshopView .dlp-head { min-height: 38px; }
+.dlp-head button .app-ic { width: 14px; height: 14px; }
+#workshopView .dlp-head button { display: inline-flex; align-items: center; gap: 8px; max-width: 50%; }
+.dlp-head button > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mods-games { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 18px; }
+#workshopView .mods-game {
+    display: flex;
+    padding: 0;
+    border: 1px solid var(--border-color) !important;
+    border-radius: 14px !important;
+    background: var(--card-bg) !important;
+    color: var(--text-color) !important;
+    font: inherit;
+    text-align: left;
+    white-space: normal;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 160px auto 290px;
+    transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease !important;
+}
+#workshopView .mods-game:hover {
+    transform: translateY(-4px) !important;
+    border-color: color-mix(in srgb, var(--accent) 60%, var(--border-color)) !important;
+    box-shadow: 0 16px 32px -14px rgba(0, 0, 0, 0.8) !important;
+}
+.mods-game .dl-title { display: block; text-overflow: ellipsis; white-space: nowrap; }
+#workshopDetail:focus { outline: none; }
+
+/* ---------- The game's header ---------- */
+.mods-hero {
+    position: relative;
+    isolation: isolate;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 14px 20px;
+    min-height: 128px;
+    margin-bottom: 14px;
+    padding: 16px 20px 16px 16px;
+    box-sizing: border-box;
+    overflow: hidden;
+    border: 1px solid var(--border-color);
+    border-radius: 18px;
+    background: #0b0b10;
+    color: #fff;
+}
+.mods-hero-art { position: absolute; inset: 0; z-index: -2; width: 100%; height: 100%; object-fit: cover; object-position: center 30%; }
+.mods-hero-art.is-icon { filter: blur(34px) brightness(0.7); transform: scale(1.3); }
+.mods-hero::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: linear-gradient(to right, rgba(6, 6, 10, 0.9), rgba(6, 6, 10, 0.6) 45%, rgba(6, 6, 10, 0.5));
+}
+.mods-cover { flex: none; position: relative; width: 68px; aspect-ratio: 5 / 7; overflow: hidden; border-radius: 9px; background: #15151c; box-shadow: 0 10px 24px -8px rgba(0, 0, 0, 0.9); }
+.mods-cover img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.mods-cover.is-missing::before { content: attr(data-initial); position: absolute; inset: 0; display: grid; place-items: center; font-size: 26px; font-weight: 700; }
+.mods-hero-copy { flex: 1 1 220px; min-width: 0; }
+.mods-hero h1 { margin: 0; overflow: hidden; color: #fff; font-size: 26px; line-height: 1.3; letter-spacing: -0.018em; text-overflow: ellipsis; white-space: nowrap; }
+.mods-status { display: flex; align-items: center; gap: 8px; min-height: 20px; margin-top: 3px; overflow: hidden; color: rgba(255, 255, 255, 0.8); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mods-status:empty { display: none; }
+.mods-status > span + span:not(.mods-status-name)::before { content: '·'; margin-right: 8px; opacity: 0.6; }
+.mods-status .dl-spinner { flex: none; width: 13px; height: 13px; border-color: rgba(255, 255, 255, 0.28); border-top-color: #fff; }
+.mods-status-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.mods-hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.mods-hero-links { display: flex; flex-wrap: wrap; gap: 10px; }
+.mods-tabs { display: flex; gap: 2px; padding: 3px; border-radius: 12px; background: rgba(10, 8, 16, 0.62); }
+#workshopView .mods-hero button {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 36px;
+    padding: 0 15px;
+    border-color: transparent !important;
+    border-radius: 10px !important;
+    background: transparent !important;
+    color: rgba(255, 255, 255, 0.82) !important;
+    font-size: 13px;
+    font-weight: 600;
+}
+#workshopView .mods-hero button:hover { background: rgba(255, 255, 255, 0.1) !important; color: #fff !important; }
+#workshopView .mods-tabs button { height: 32px; border-radius: 9px !important; }
+#workshopView .mods-tabs button[aria-pressed="true"] { background: rgba(255, 255, 255, 0.2) !important; color: #fff !important; }
+#workshopView .mods-hero .mods-change { background: rgba(10, 8, 16, 0.62) !important; }
+#workshopView .mods-hero .mods-change:hover { background: rgba(44, 38, 58, 0.82) !important; }
+.mods-hero button .app-ic { width: 15px; height: 15px; }
+.mods-count { min-width: 10px; padding: 1px 7px; border-radius: 99px; background: rgba(255, 255, 255, 0.18); font-size: 11.5px; font-variant-numeric: tabular-nums; text-align: center; }
+.mods-count:empty { display: none; }
+.mods-running, .mods-hint {
+    --tone: #f59e0b;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 14px;
+    padding: 10px 16px;
+    border: 1px solid color-mix(in srgb, var(--tone) 34%, transparent);
+    border-radius: 12px;
+    background: linear-gradient(color-mix(in srgb, var(--tone) 12%, transparent), color-mix(in srgb, var(--tone) 12%, transparent)), linear-gradient(var(--card-bg), var(--card-bg)), var(--bg-color);
+    font-size: 13px;
+}
+.mods-running .app-ic, .mods-hint .app-ic { flex: none; width: 15px; height: 15px; }
+/* What a mod asks for after it was installed. It stays until it is closed. */
+.mods-hint { --tone: var(--accent); padding-right: 8px; line-height: 1.5; }
+.mods-hint div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.mods-hint strong { display: block; }
+#workshopView .mods-hint button { display: inline-grid; flex: none; place-items: center; width: 32px; height: 32px; padding: 0; border-color: transparent !important; }
+.mods-hint button .app-ic { width: 13px; height: 13px; }
+
+/* ---------- Mods ---------- */
+.mods-results { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 370px), 1fr)); gap: 12px; transition: opacity 0.16s ease; }
+.mods-results.is-stale { opacity: 0.45; }
+.mods-end { height: 1px; }
+.mods-results + div:not([hidden]) { margin-top: 12px; }
+.mod-card {
+    position: relative;
+    display: grid;
+    grid-template-columns: 92px minmax(0, 1fr);
+    gap: 14px;
+    min-width: 0;
+    height: 142px;
+    box-sizing: border-box;
+    padding: 13px;
+    border: 1px solid var(--border-color);
+    border-radius: 14px;
+    background: var(--card-bg);
+    cursor: pointer;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 370px auto 142px;
+    transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+.mod-card:hover { transform: translateY(-3px); border-color: color-mix(in srgb, var(--accent) 60%, var(--border-color)); box-shadow: 0 14px 28px -16px rgba(0, 0, 0, 0.8); }
+.mods-icon { position: relative; flex: none; overflow: hidden; background: color-mix(in srgb, var(--text-color) 7%, transparent); }
+.mods-icon img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.mods-icon.is-missing::before {
+    content: attr(data-initial);
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(160deg, color-mix(in srgb, var(--accent) 26%, var(--card-bg)), var(--card-bg));
+    color: color-mix(in srgb, var(--text-color) 60%, transparent);
+    font-size: 1.6em;
+    font-weight: 700;
+}
+.mod-card-icon { width: 92px; height: 92px; border-radius: 11px; font-size: 22px; }
+.mod-card-body { display: flex; flex-direction: column; min-width: 0; }
+.mod-card-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mod-card h3 { margin: 0; overflow: hidden; font-size: 14.5px; font-weight: 650; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
+.mod-tag { flex: none; padding: 2px 7px; border-radius: 99px; background: color-mix(in srgb, var(--text-color) 10%, transparent); font-size: 10.5px; font-weight: 600; }
+.mod-card-author { overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; opacity: 0.62; }
+.mod-card p { display: -webkit-box; margin: 5px 0 0; overflow: hidden; font-size: 12.5px; line-height: 1.4; overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; opacity: 0.8; }
+.mod-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: auto; }
+/* What does not fit goes to a second line, which is not shown: never half a word. */
+.mod-facts { display: flex; flex-wrap: wrap; gap: 11px; height: 1.5em; min-width: 0; overflow: hidden; font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; opacity: 0.66; }
+.mod-facts > span, .mod-hero-facts > span { display: inline-flex; align-items: center; gap: 4px; }
+.mod-facts .app-ic { width: 12px; height: 12px; }
+#workshopView .mod-install {
+    --done: 0;
+    position: relative;
+    isolation: isolate;
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-width: 98px;
+    height: 32px;
+    padding: 0 12px;
+    overflow: hidden;
+    border-color: color-mix(in srgb, var(--accent) 38%, transparent) !important;
+    border-radius: 9px !important;
+    background: color-mix(in srgb, var(--accent) 16%, transparent) !important;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    font-weight: 650;
+    white-space: nowrap;
+    transition: background-color 0.16s ease, border-color 0.16s ease !important;
+}
+#workshopView .mod-install:not(:disabled):hover, #workshopView .mod-install[data-state="update"] { background: var(--accent) !important; border-color: transparent !important; color: #fff !important; }
+.mod-install::before { content: ''; position: absolute; inset: 0; z-index: -1; background: color-mix(in srgb, var(--accent) 55%, transparent); transform: scaleX(var(--done)); transform-origin: left; transition: transform 0.25s ease; }
+#workshopView .mod-install[data-state="running"] { background: color-mix(in srgb, var(--accent) 16%, transparent) !important; color: var(--text-color) !important; cursor: default; }
+#workshopView .mod-install[data-state="installed"] { border-color: transparent !important; background: color-mix(in srgb, #57d79b 13%, transparent) !important; opacity: 1; }
+.mod-install[data-state="installed"] .app-ic { color: #35b97d; }
+.mods-button-mark { display: inline-flex; }
+.mod-install .app-ic { width: 13px; height: 13px; }
+.mod-install .dl-spinner { width: 12px; height: 12px; border-top-color: currentColor; }
+
+/* The Steam Workshop is about pictures: large ones, with the name below. */
+.mods-results.is-pictures { grid-template-columns: repeat(auto-fill, minmax(212px, 1fr)); gap: 16px; }
+.is-pictures .mod-card { display: flex; flex-direction: column; gap: 0; height: auto; padding: 0; overflow: hidden; contain-intrinsic-size: auto 212px auto 230px; }
+.is-pictures .mod-card-icon { width: 100%; height: auto; aspect-ratio: 16 / 10; border-radius: 0; font-size: 34px; }
+.is-pictures .mod-card-body { flex: 1; gap: 10px; padding: 11px 12px 12px; }
+.is-pictures .mod-card h3 { display: -webkit-box; height: 2.6em; font-size: 13.5px; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.is-pictures .mod-install { flex: 1; }
+.is-pictures .mod-facts { display: none; }
+
+/* A mod site with wide pictures: the picture on top, the words below it. */
+.mods-results.is-wide { grid-template-columns: repeat(auto-fill, minmax(min(100%, 256px), 1fr)); gap: 14px; }
+.is-wide .mod-card { display: flex; flex-direction: column; gap: 0; height: auto; padding: 0; overflow: hidden; contain-intrinsic-size: auto 270px auto 300px; }
+.is-wide .mod-card-icon { width: 100%; height: auto; aspect-ratio: 16 / 9; border-radius: 0; font-size: 34px; }
+.is-wide .mod-card-body { flex: 1; padding: 11px 13px 13px; }
+.is-wide .mod-card p { min-height: 2.8em; }
+.is-wide .mod-card-foot { padding-top: 11px; }
+
+.mod-skeleton, .mod-skeleton:hover { cursor: default; pointer-events: none; transform: none; box-shadow: none; }
+.mod-skeleton .mod-card-body { gap: 10px; padding-top: 4px; }
+.is-pictures .mod-skeleton .mod-card-body { padding: 14px 12px 40px; }
+.is-wide .mod-skeleton .mod-card-body { padding: 14px 13px 66px; }
+
+/* ---------- One mod ---------- */
+#workshopDetail { container: ddp / inline-size; }
+/* Drawn once before the first click, unseen (see rehearseDetail). */
+#workshopDetail.is-rehearsing { position: absolute; top: 0; left: 0; height: 800px; overflow: clip; opacity: 0.001; will-change: opacity; pointer-events: none; }
+#workshopView .ddp-bar button { display: inline-flex; align-items: center; flex: none; gap: 7px; height: 34px; padding: 0 13px; border-color: transparent !important; border-radius: 9px !important; font-size: 13px; }
+.mods-bar-name { min-width: 0; padding: 0 14px 0 6px; overflow: hidden; font-size: 13px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.mods-bar-install { flex: none; }
+.mod-hero { position: relative; isolation: isolate; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 26px; overflow: hidden; padding: 24px; background: #14121b; color: #fff; }
+.mod-backdrop { position: absolute; inset: 0; z-index: -2; width: 100%; height: 100%; opacity: 0; transition: opacity 0.3s ease; }
+.mod-backdrop.is-drawn { opacity: 1; }
+.mod-hero::after { content: ''; position: absolute; inset: 0; z-index: -1; background: linear-gradient(to right, rgba(10, 8, 16, 0.6), rgba(10, 8, 16, 0.74)); }
+.mod-hero-icon { width: 132px; height: 132px; border-radius: 16px; box-shadow: 0 18px 40px -14px rgba(0, 0, 0, 0.9); font-size: 32px; background: #15151c; }
+:is(.is-wide .mod-card-icon, .is-picture .mod-hero-icon).is-whole img { object-fit: contain; }
+.is-wide .mod-card-icon { background: #15151c; }
+.is-picture .mod-hero-icon { width: min(400px, 40cqi); height: auto; aspect-ratio: 16 / 9; border-radius: 14px; }
+.mod-heading { min-width: 0; }
+.mod-hero h1 { margin: 0; color: #fff; font-size: clamp(21px, 2.9cqi, 31px); line-height: 1.15; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+.mod-hero-author { margin-top: 4px; font-size: 13px; opacity: 0.75; }
+.mod-hero-summary { display: -webkit-box; max-width: 78ch; margin: 10px 0 0; overflow: hidden; font-size: 13.5px; line-height: 1.5; overflow-wrap: anywhere; -webkit-line-clamp: 3; -webkit-box-orient: vertical; opacity: 0.9; }
+.mod-hero-summary[hidden] { display: none; }
+.mod-hero-facts { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 12px; font-size: 12.5px; font-variant-numeric: tabular-nums; opacity: 0.85; }
+.mod-hero-facts:empty { display: none; }
+.mod-hero-facts .app-ic { width: 13px; height: 13px; }
+.mod-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 18px; }
+#workshopView .mod-actions button { display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 8px; height: 40px; padding: 0 15px; border-radius: 11px !important; font-size: 13px; }
+#workshopView .mod-actions :is(button:not(.mod-install), select) { border-color: rgba(255, 255, 255, 0.16) !important; background-color: rgba(255, 255, 255, 0.1) !important; color: #fff !important; }
+#workshopView .mod-actions button:not(.mod-install):not(:disabled):hover { background-color: rgba(255, 255, 255, 0.2) !important; }
+#workshopView .mod-actions [hidden] { display: none; }
+#workshopView .mod-actions .mod-install { min-width: 132px; padding: 0 20px; color: #fff !important; font-size: 13.5px; }
+#workshopView :is(.mod-actions, .mods-bar-install) .mod-install:is([data-state="install"], [data-state="other"]):not(:disabled) { background: var(--accent) !important; border-color: transparent !important; color: #fff !important; }
+.mod-actions .app-ic { width: 14px; height: 14px; }
+.mod-version { flex: 1 1 140px; max-width: 270px; }
+#workshopView .mod-version select { width: 100%; height: 40px; margin: 0; padding: 0 10px; border-radius: 11px !important; font-size: 13px; text-overflow: ellipsis; transform: none !important; }
+#workshopView .mod-version select option { background: #1b1924; color: #fff; }
+.mod-links { display: contents; }
+
+.mod-columns { display: grid; grid-template-columns: minmax(0, 1fr) 256px; align-items: start; gap: 30px; padding: 24px 26px 30px; }
+.mod-columns:has(> .mod-side[hidden]) { grid-template-columns: minmax(0, 1fr); }
+.mod-side { position: sticky; top: 32px; display: grid; gap: 22px; min-width: 0; }
+#workshopView .mod-side[hidden], .mod-side > [hidden] { display: none; }
+.mod-side h3 { margin: 0 0 10px; font-size: 14px; letter-spacing: -0.01em; }
+.mod-side dl { display: grid; gap: 9px; margin: 0; font-size: 12.5px; line-height: 1.4; }
+.mod-side dl > div { display: flex; justify-content: space-between; gap: 14px; }
+.mod-side dt { flex: none; opacity: 0.62; }
+.mod-side dd { margin: 0; min-width: 0; overflow-wrap: anywhere; text-align: right; }
+.mod-needs { display: grid; gap: 2px; max-height: 320px; margin: 0 -8px; overflow-y: auto; scrollbar-width: thin; }
+#workshopView .mod-needs button { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 6px 8px; border-color: transparent !important; border-radius: 9px !important; font-size: 13px; font-weight: 500; text-align: left; }
+.mod-needs button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mod-need-icon { width: 30px; height: 30px; border-radius: 7px; font-size: 9px; }
+@container ddp (max-width: 780px) {
+    .mod-columns { grid-template-columns: minmax(0, 1fr); gap: 22px; }
+    .mod-side { position: static; order: -1; }
+    .mod-side dl { display: flex; flex-wrap: wrap; gap: 10px 28px; }
+    .mod-side dl > div { display: block; }
+    .mod-side dd { text-align: left; }
+}
+@container ddp (max-width: 620px) {
+    .mod-hero { grid-template-columns: minmax(0, 1fr); gap: 18px; padding: 18px; }
+    .is-picture .mod-hero-icon { width: 100%; }
+    .mod-columns { padding: 18px; }
+}
+
+.mod-readme { min-width: 0; max-width: 120ch; font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; user-select: text; }
+.mod-readme > :first-child { margin-top: 0; }
+.mod-readme :is(h3, h4, h5) { margin: 26px 0 8px; line-height: 1.3; letter-spacing: -0.01em; }
+.mod-readme h3 { font-size: 18px; }
+.mod-readme h4 { font-size: 15.5px; }
+.mod-readme h5 { font-size: 13.5px; }
+.mod-readme :is(p, ul, ol, pre, table, blockquote, details) { margin: 0 0 12px; }
+.mod-readme :is(ul, ol) { padding-left: 22px; }
+.mod-readme li { margin: 3px 0; }
+.mod-readme hr { height: 1px; margin: 20px 0; border: 0; background: color-mix(in srgb, var(--text-color) 12%, transparent); }
+.mod-readme img { max-width: 100%; max-height: 520px; height: auto; border-radius: 9px; object-fit: contain; vertical-align: middle; }
+.mod-readme a { color: color-mix(in srgb, var(--accent) 72%, var(--text-color)); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.mod-readme a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.mod-readme :is(code, kbd) { padding: 2px 5px; border-radius: 5px; background: color-mix(in srgb, var(--text-color) 9%, transparent); font-size: 0.92em; }
+.mod-readme pre { padding: 12px 14px; overflow-x: auto; border-radius: 10px; background: color-mix(in srgb, var(--text-color) 7%, transparent); line-height: 1.5; }
+.mod-readme pre code { padding: 0; background: none; }
+.mod-readme blockquote { padding: 10px 14px; border-radius: 10px; background: color-mix(in srgb, var(--text-color) 6%, transparent); }
+.mod-readme blockquote > :last-child { margin-bottom: 0; }
+.mod-readme table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.mod-readme :is(th, td) { padding: 6px 12px; border: 1px solid color-mix(in srgb, var(--text-color) 13%, transparent); overflow-wrap: normal; text-align: left; }
+.mod-readme summary { cursor: pointer; font-weight: 600; }
+.mod-readme-none { opacity: 0.72; }
+
+/* ---------- A website and the download from it ---------- */
+.mods-handoff { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; padding: 18px; border: 1px solid var(--border-color); border-radius: 18px; background: linear-gradient(var(--card-bg), var(--card-bg)), var(--bg-color); }
+.mods-steps { padding: 14px 14px 14px 12px; }
+.mods-handoff h2 { margin: 0 0 6px; font-size: 18px; letter-spacing: -0.01em; }
+.mods-handoff p { margin: 0; font-size: 13px; line-height: 1.5; opacity: 0.8; }
+.mods-steps ol { display: grid; gap: 14px; margin: 20px 0 0; padding: 0; list-style: none; counter-reset: step; }
+.mods-steps li { display: flex; align-items: center; gap: 13px; font-size: 14px; line-height: 1.45; counter-increment: step; }
+.mods-steps li::before { content: counter(step); display: grid; place-items: center; flex: none; width: 30px; height: 30px; border-radius: 50%; background: color-mix(in srgb, var(--accent) 18%, transparent); font-size: 13px; font-weight: 700; }
+.mods-stage { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 290px; padding: 22px; box-sizing: border-box; border-radius: 14px; background: color-mix(in srgb, var(--text-color) 5%, transparent); text-align: center; }
+.mods-stage p { display: grid; gap: 3px; max-width: 46ch; overflow-wrap: anywhere; }
+.mods-ring { position: relative; display: grid; place-items: center; width: 84px; height: 84px; margin-bottom: 20px; border-radius: 50%; background: color-mix(in srgb, var(--accent) 16%, transparent); color: color-mix(in srgb, var(--accent) 60%, var(--text-color)); }
+.mods-ring .app-ic { width: 32px; height: 32px; }
+.mods-ring i { position: absolute; inset: 0; border-radius: 50%; opacity: 0; }
+[data-phase="waiting"] .mods-ring i { border: 2px solid var(--accent); animation: modsRing 2.4s cubic-bezier(0.2, 0.6, 0.35, 1) infinite; }
+[data-phase="waiting"] .mods-ring i + i { animation-delay: 1.2s; }
+:is([data-phase="found"], [data-phase="downloading"], [data-phase="unpacking"], [data-phase="installing"]) .mods-ring i:first-child {
+    inset: -6px;
+    opacity: 1;
+    background: conic-gradient(var(--accent) 28%, transparent 0);
+    -webkit-mask: radial-gradient(closest-side, transparent calc(100% - 4px), #000 calc(100% - 3.5px));
+    mask: radial-gradient(closest-side, transparent calc(100% - 4px), #000 calc(100% - 3.5px));
+    animation: dlSpin 1s linear infinite;
+}
+.mods-stage .mods-ring.has-percent i:first-child { background: conic-gradient(var(--accent) calc(var(--done, 0) * 360deg), color-mix(in srgb, var(--text-color) 14%, transparent) 0); animation: none; }
+[data-phase="done"] .mods-ring { background: color-mix(in srgb, #57d79b 18%, transparent); color: #35b97d; }
+[data-phase="error"] .mods-ring { background: color-mix(in srgb, #f59e0b 18%, transparent); color: color-mix(in srgb, #f59e0b 80%, var(--text-color)); }
+@keyframes modsRing { 0% { opacity: 0.8; transform: scale(1); } 100% { opacity: 0; transform: scale(1.75); } }
+.mods-handoff-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; min-height: 36px; margin-top: 18px; }
+#workshopView .mods-handoff-actions button { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 16px; border-radius: 10px !important; font-size: 13px; }
+
+.mods-connect { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 18px; padding: 20px 14px 6px 12px; }
+.mods-connect form { display: flex; flex-wrap: wrap; gap: 8px; }
+#workshopView .mods-connect input { flex: 1 1 200px; min-width: 0; height: 40px; margin: 0; padding: 0 13px; box-sizing: border-box; border-radius: 11px; font-size: 13.5px; }
+#workshopView .mods-connect button { display: inline-flex; align-items: center; gap: 8px; height: 40px; margin: 0; padding: 0 16px; border-radius: 11px !important; font-size: 13px; }
+.mods-handoff .mods-connect-note { margin-top: 9px; font-size: 12px; opacity: 0.65; }
+.mods-handoff .mods-connect-problem { margin-top: 9px; color: color-mix(in srgb, #f59e0b 80%, var(--text-color)); opacity: 1; }
+#workshopView .mods-account { height: 36px; padding: 0 12px; border-radius: 10px !important; font-size: 13px; }
+#workshopView .mods-account:not([hidden]) { display: inline-flex; align-items: center; gap: 8px; max-width: 170px; }
+.mods-account > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- Installed ---------- */
+.mods-rows { position: relative; display: grid; gap: 22px; }
+.mods-rows section { min-width: 0; }
+.mods-rows h2 { display: inline-block; margin: 0 0 10px; padding: 3px 12px; border-radius: 99px; background: linear-gradient(var(--card-bg), var(--card-bg)), var(--bg-color); font-size: 13px; }
+.mods-row-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 430px), 1fr)); gap: 8px; }
+.mod-row { display: flex; align-items: center; gap: 13px; min-width: 0; min-height: 68px; box-sizing: border-box; padding: 10px 13px; border: 1px solid var(--border-color); border-radius: 13px; background: var(--card-bg); }
+.mod-row-icon { width: 46px; height: 46px; border-radius: 9px; font-size: 13px; transition: opacity 0.2s ease, filter 0.2s ease; }
+.mod-row.is-off .mod-row-icon { filter: grayscale(1); opacity: 0.45; }
+.mod-row.is-off .mod-row-copy { opacity: 0.6; }
+.mod-row-copy { flex: 1; min-width: 0; transition: opacity 0.2s ease; }
+#workshopView .mod-row-name { display: block; max-width: 100%; padding: 0; overflow: hidden; border: 0 !important; border-radius: 4px !important; background: none !important; box-shadow: none; font-size: 14px; font-weight: 650; line-height: 1.35; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+#workshopView button.mod-row-name:hover { text-decoration: underline; text-underline-offset: 3px; }
+.mod-row-meta { display: flex; margin-top: 2px; overflow: hidden; font-size: 12px; white-space: nowrap; opacity: 0.68; }
+.mod-row-meta > span { overflow: hidden; text-overflow: ellipsis; }
+.mod-row-meta > span:first-child { flex: none; }
+.mod-row-meta > span + span::before { content: '·'; margin: 0 6px; }
+.mod-row.has-problem { flex-wrap: wrap; row-gap: 8px; }
+.mod-row-problem { display: flex; flex-basis: 100%; gap: 7px; color: color-mix(in srgb, #ffb648 78%, var(--text-color)); font-size: 12px; line-height: 1.4; }
+.mod-row-problem .app-ic { flex: none; width: 14px; height: 14px; margin-top: 1px; }
+.mod-row-actions { display: flex; flex: none; align-items: center; gap: 8px; }
+#workshopView .mod-row-actions .mods-main-button { height: 32px; padding: 0 12px; border-radius: 9px !important; font-size: 12.5px; }
+#workshopView .mods-round { display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border-color: transparent !important; border-radius: 9px !important; opacity: 0.75; }
+#workshopView .mods-round:hover:not(:disabled) { background: color-mix(in srgb, #f0384f 18%, transparent) !important; opacity: 1; }
+.mods-round .app-ic { width: 15px; height: 15px; }
+#workshopView .mods-switch { position: relative; flex: none; width: 42px; height: 24px; padding: 0; border: 0 !important; border-radius: 99px !important; background: color-mix(in srgb, var(--text-color) 20%, transparent) !important; transition: background-color 0.2s ease !important; }
+#workshopView .mods-switch[aria-checked="true"] { background: var(--accent) !important; }
+.mods-switch span { position: absolute; top: 4px; left: 4px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 0.24s cubic-bezier(0.34, 1.4, 0.64, 1); }
+.mods-switch[aria-checked="true"] span { transform: translateX(18px); }
+
+.mods-drop { position: fixed; z-index: 60; display: grid; place-content: center; justify-items: center; gap: 12px; box-sizing: border-box; border: 2px dashed var(--accent); border-radius: 20px; background: color-mix(in srgb, var(--bg-color) 82%, transparent); font-size: 17px; pointer-events: none; }
+.mods-drop .app-ic { width: 34px; height: 34px; }
+
+/* ---------- Less room ---------- */
+@container mods (max-width: 820px) {
+    .mods-handoff, .mods-connect { grid-template-columns: minmax(0, 1fr); }
+    .mods-bar { position: static; } /* it takes several lines here and would cover the mods */
+    .mods-games { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 12px; }
+    .mods-hero-actions { flex-basis: 100%; }
+    .mods-hero-links { margin-left: auto; }
+    .mods-quiet > span:last-child { display: none; }
+    #workshopView .mods-bar-actions .mods-quiet { padding: 0 11px; }
+}
+@container mods (max-width: 520px) {
+    .mod-row { flex-wrap: wrap; }
+    .mod-row-actions { flex-basis: 100%; justify-content: flex-end; }
+    .mod-hero-icon { width: 84px; height: 84px; }
+}
+body:is(.less-animations, .reduce-motion) :is(.mod-card, .mods-results, .mod-install::before, .mod-row-icon, .mod-row-copy, .mods-switch span) { transition: none; }
+body:is(.less-animations, .reduce-motion) :is(.mod-install::before, .mod-backdrop) { transition: none; }
+body:is(.less-animations, .reduce-motion) #workshopView :is(.mods-game, .mod-install, .mods-switch, .dl-source) { transition: none !important; }
+body:is(.less-animations, .reduce-motion) .mod-card:hover { transform: none; }
+body:is(.less-animations, .reduce-motion) #workshopView .mods-game:hover { transform: none !important; }
+body:is(.less-animations, .reduce-motion) .mods-ring i { animation: none !important; }
+body:is(.less-animations, .reduce-motion) [data-phase="waiting"] .mods-ring i:first-child { opacity: 0.6; }

@@ -31,7 +31,8 @@
     let steamSchemaQueueTimer = null;
     let steamSchemaBatchPending = false;
     let hubSort = 'recent';
-    let hubView = 'browse';
+    let hubView = 'games';
+    const hubPanes = { browse: { draw: () => {}, fresh: false }, games: { draw: () => {}, fresh: false } };
     let browseLimit = BROWSE_PAGE;
     let librarySyncQueue = Promise.resolve();
     let lastImportReport = null;
@@ -296,6 +297,7 @@
         if (openable) {
             row.tabIndex = 0;
             row.dataset.achievementOpen = String(options.gameIndex);
+            row.dataset.key = `${options.gameIndex}:${item.id}`;
         }
         const copy = SafeDom.element(document, 'div', { className: 'achievement-copy' }, [
             SafeDom.element(document, 'div', { className: 'achievement-name', text: name })
@@ -307,16 +309,16 @@
         return row;
     }
 
-    function openGameFromHub(index) {
+    function openGameFromHub(index, art = null) {
         const game = games()[index];
         if (game) expandedGamePanels.add(String(game.id));
-        if (context && typeof context.openGamePage === 'function') context.openGamePage(index);
+        if (context && typeof context.openGamePage === 'function') context.openGamePage(index, art);
     }
 
-    function collectRecentUnlocks() {
+    function collectRecentUnlocks(dataOf = game => normalizeAchievementData(game.achievementData, game.steamAppId)) {
         const recent = [];
         games().forEach((game, gameIndex) => {
-            const data = normalizeAchievementData(game.achievementData, game.steamAppId);
+            const data = dataOf(game);
             if (!data) return;
             data.items.forEach(item => {
                 if (item.unlocked && item.unlockTime) recent.push({ game, gameIndex, item });
@@ -345,10 +347,107 @@
         element.style.display = 'block';
     }
 
-    function renderHub() {
+    function progressTrack(percent) {
+        const fill = SafeDom.element(document, 'div', { className: 'achievement-progress-fill' });
+        fill.style.width = `${Math.max(0, Math.min(100, Number(percent) || 0))}%`;
+        return SafeDom.element(document, 'div', { className: 'achievement-progress-track' }, [fill]);
+    }
+
+    function gameArtElement(game, className) {
+        const art = SafeDom.element(document, 'div', { className }, [themedIconElement('trophy')]);
+        const artwork = gameArtwork(game);
+        if (artwork) {
+            const image = SafeDom.element(document, 'img');
+            image.alt = ''; image.loading = 'lazy'; image.decoding = 'async';
+            image.onerror = () => image.remove();
+            SafeDom.setImageSource(image, artwork, { allowFile: true, allowSteam: true, allowData: true, maxDataLength: 2 * 1024 * 1024 });
+            art.append(image);
+        }
+        return art;
+    }
+
+    /** Redraws a list; what stays in it glides to its new place. */
+    function redrawList(list, elements) {
+        window.SailMotion.glide(list, element => element.dataset.key, () => list.replaceChildren(...elements));
+    }
+
+    function renderOverview(tracked, totals, entering) {
+        const percent = totals.total ? Math.round(totals.unlocked / totals.total * 100) : 0;
+        const values = {
+            achievementStatGames: tracked.length,
+            achievementStatUnlocked: totals.unlocked,
+            achievementStatTotal: totals.total,
+            achievementStatPerfect: tracked.filter(row => row.summary.unlocked === row.summary.total).length
+        };
+        Object.entries(values).forEach(([id, value]) => { document.getElementById(id).textContent = Number(value).toLocaleString(); });
+        document.getElementById('achievementStatCompletion').textContent = `${percent}%`;
+        document.getElementById('achievementOverview').hidden = !tracked.length;
+        // Nothing to search through yet.
+        document.querySelector('#achievementsView .achievement-toolbar').hidden = !tracked.length;
+        const ring = document.getElementById('achievementRing');
+        ring.style.strokeDashoffset = String(100 - percent);
+        if (entering) window.SailMotion.animate(ring, [{ strokeDashoffset: 100 }, { strokeDashoffset: 100 - percent }], 900, { delay: 80, fill: 'backwards' });
+
+        const close = tracked.filter(row => row.summary.unlocked > 0 && row.summary.unlocked < row.summary.total)
+            .sort((left, right) => right.summary.unlocked / right.summary.total - left.summary.unlocked / left.summary.total).slice(0, 3);
+        document.getElementById('achievementClosePanel').hidden = !close.length;
+        document.getElementById('achievementCloseList').replaceChildren(...close.map(row => {
+            const left = row.summary.total - row.summary.unlocked;
+            const element = SafeDom.element(document, 'div', { className: 'ach-close-game' }, [
+                gameArtElement(row.game, 'ach-close-art'),
+                SafeDom.element(document, 'div', { className: 'ach-close-copy' }, [
+                    SafeDom.element(document, 'strong', { className: 'achievement-game-title', text: String(row.game.name || '').slice(0, 256) }),
+                    progressTrack(row.summary.percent),
+                    SafeDom.element(document, 'div', { className: 'achievement-game-progress' }, [
+                        SafeDom.element(document, 'span', { text: left === 1 ? '1 achievement left' : `${left} achievements left` }),
+                        SafeDom.element(document, 'strong', { text: `${row.summary.percent}%` })
+                    ])
+                ])
+            ]);
+            element.tabIndex = 0;
+            element.setAttribute('role', 'button');
+            element.dataset.achievementOpen = String(row.gameIndex);
+            return element;
+        }));
+        if (entering) {
+            document.querySelectorAll('#achievementCloseList .achievement-progress-fill').forEach((fill, index) =>
+                window.SailMotion.animate(fill, [{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], 700, { delay: 120 + index * 70, fill: 'backwards' }));
+        }
+    }
+
+    function gameCardElement(row) {
+        const perfect = row.summary.unlocked === row.summary.total;
+        const card = SafeDom.element(document, 'article', { className: `achievement-game-card${perfect ? ' is-perfect' : ''}` });
+        card.tabIndex = 0;
+        card.setAttribute('role', 'button');
+        card.dataset.achievementOpen = String(row.gameIndex);
+        card.dataset.key = String(row.gameIndex);
+        const art = gameArtElement(row.game, 'achievement-game-art');
+        if (perfect) art.append(SafeDom.element(document, 'span', { className: 'ach-perfect' }, [themedIconElement('trophy'), SafeDom.element(document, 'span', { text: 'Perfect' })]));
+        card.append(art, SafeDom.element(document, 'div', { className: 'achievement-game-body' }, [
+            SafeDom.element(document, 'h3', { className: 'achievement-game-title', text: String(row.game.name || '').slice(0, 256) }),
+            progressTrack(row.summary.percent),
+            SafeDom.element(document, 'div', { className: 'achievement-game-progress' }, [
+                SafeDom.element(document, 'span', { text: `${row.summary.unlocked} / ${row.summary.total} unlocked` }),
+                SafeDom.element(document, 'strong', { text: `${row.summary.percent}%` })
+            ]),
+            unlockDataMissing({ game: row.game, summary: row.summary, tracking: trackingEnabled(), credentialsReady: steamCredentialsReady() })
+                ? SafeDom.element(document, 'div', { className: 'achievement-no-data', text: SHORT_NOTE, title: LONG_NOTE }) : null
+        ].filter(Boolean)));
+        return card;
+    }
+
+    function renderHub(options) {
         hubRenderFrame = null;
         const view = document.getElementById('achievementsView');
-        if (!view) return;
+        // Opening the page draws it, so there is nothing to keep up to date while another page is shown.
+        if (!view || getComputedStyle(view).display === 'none') return;
+        // Every list below reads the same achievements; preparing them once per drawing is most of the work.
+        const prepared = new Map();
+        const dataOf = game => {
+            if (!prepared.has(game)) prepared.set(game, normalizeAchievementData(game.achievementData, game.steamAppId));
+            return prepared.get(game);
+        };
         const notice = document.getElementById('achievementTrackingNotice');
         if (notice) {
             notice.style.display = trackingEnabled() ? 'none' : 'block';
@@ -364,15 +463,16 @@
         const sortSelect = document.getElementById('achievementSortSelect');
         if (sortSelect && sortSelect.value) hubSort = sortSelect.value;
         const rows = [];
-        let total = 0;
-        let unlocked = 0;
+        const tracked = [];
+        const totals = { total: 0, unlocked: 0 };
 
         games().forEach((game, gameIndex) => {
-            const data = normalizeAchievementData(game.achievementData, game.steamAppId);
+            const data = dataOf(game);
             if (!data || !data.items.length) return;
             const summary = summarizeAchievementData(data);
-            total += summary.total;
-            unlocked += summary.unlocked;
+            tracked.push({ game, gameIndex, summary });
+            totals.total += summary.total;
+            totals.unlocked += summary.unlocked;
             const matchingItems = data.items.filter(item => {
                 if (filter === 'unlocked' && !item.unlocked) return false;
                 if (filter === 'locked' && item.unlocked) return false;
@@ -391,85 +491,51 @@
             rows.sort((left, right) => (right.summary.latestUnlock && right.summary.latestUnlock.unlockTime || 0) - (left.summary.latestUnlock && left.summary.latestUnlock.unlockTime || 0));
         }
 
-        const trackedGames = games().filter(game => normalizeAchievementData(game.achievementData, game.steamAppId)?.items.length).length;
-        const percent = total ? Math.round(unlocked / total * 100) : 0;
-        const values = {
-            achievementStatGames: trackedGames,
-            achievementStatUnlocked: unlocked,
-            achievementStatTotal: total,
-            achievementStatCompletion: `${percent}%`
-        };
-        Object.entries(values).forEach(([id, value]) => {
-            const element = document.getElementById(id);
-            if (element) element.textContent = value;
-        });
+        renderOverview(tracked, totals, !!(options && options.entering));
 
         const recentElement = document.getElementById('achievementRecentList');
         if (recentElement) {
-            const recent = collectRecentUnlocks().slice(0, 8);
+            const recent = collectRecentUnlocks(dataOf).slice(0, 6);
+            document.getElementById('achievementRecentPanel').hidden = !tracked.length;
             recentElement.replaceChildren(...(recent.length
                 ? recent.map(row => itemRowElement(row.item, row.game, { showGame: true, gameIndex: row.gameIndex }))
                 : [SafeDom.element(document, 'div', { className: 'achievement-empty', text: 'Your recent unlocks will show up here.' })]));
         }
 
-        const browsePanel = document.getElementById('achievementBrowsePanel');
-        const browseList = document.getElementById('achievementBrowseList');
-        const browseMore = document.getElementById('achievementBrowseMore');
-        const browseCollapse = document.getElementById('achievementBrowseCollapse');
-        const browsable = collectBrowsableAchievements(games(), { search, filter, sort: hubSort === 'completion' ? 'recent' : hubSort });
-        const paged = pageAchievements(browsable, browseLimit);
-        if (browseList) {
-            browseList.replaceChildren(...(paged.shown.length
+        // Only the list being looked at is drawn; the other one waits until it is opened.
+        hubPanes.browse.draw = () => {
+            const browseMore = document.getElementById('achievementBrowseMore');
+            const browsable = collectBrowsableAchievements(games(), { search, filter, sort: hubSort === 'completion' ? 'recent' : hubSort, dataOf });
+            const paged = pageAchievements(browsable, browseLimit);
+            redrawList(document.getElementById('achievementBrowseList'), paged.shown.length
                 ? paged.shown.map(row => itemRowElement(row.item, row.game, { showGame: true, gameIndex: row.gameIndex }))
                 : [SafeDom.element(document, 'div', {
                     className: 'achievement-empty',
                     text: search || filter !== 'all' ? 'No achievements match this search or filter.' : 'Unlocks and locked achievements from your library will show up here after a local scan.'
-                })]));
-        }
-        if (browseMore) {
+                })]);
             browseMore.hidden = paged.remaining <= 0;
             browseMore.textContent = paged.remaining > 0 ? `Show more (${paged.remaining} remaining)` : '';
-        }
-        if (browseCollapse) browseCollapse.hidden = browseLimit <= BROWSE_PAGE;
-
-        const grid = document.getElementById('achievementGameGrid');
-        if (grid) {
-            const cards = rows.map(row => {
-                const artwork = gameArtwork(row.game);
-                const card = SafeDom.element(document, 'article', { className: 'achievement-game-card' });
-                card.tabIndex = 0;
-                card.setAttribute('role', 'button');
-                card.dataset.achievementOpen = String(row.gameIndex);
-                const art = SafeDom.element(document, 'div', { className: 'achievement-game-art' });
-                if (artwork) {
-                    const image = SafeDom.element(document, 'img');
-                    image.alt = '';
-                    SafeDom.setImageSource(image, artwork, { allowFile: true, allowSteam: true, allowData: true, maxDataLength: 2 * 1024 * 1024 });
-                    art.append(image);
-                }
-                const fill = SafeDom.element(document, 'div', { className: 'achievement-progress-fill' });
-                fill.style.width = `${Math.max(0, Math.min(100, Number(row.summary.percent) || 0))}%`;
-                card.append(art, SafeDom.element(document, 'div', { className: 'achievement-game-body' }, [
-                    SafeDom.element(document, 'h3', { className: 'achievement-game-title', text: String(row.game.name || '').slice(0, 256) }),
-                    SafeDom.element(document, 'div', { className: 'achievement-progress-track' }, [fill]),
-                    SafeDom.element(document, 'div', { className: 'achievement-game-progress' }, [
-                        SafeDom.element(document, 'span', { text: `${row.summary.unlocked} / ${row.summary.total} unlocked` }),
-                        SafeDom.element(document, 'strong', { text: `${row.summary.percent}%` })
-                    ]),
-                    unlockDataMissing({ game: row.game, summary: row.summary, tracking: trackingEnabled(), credentialsReady: steamCredentialsReady() })
-                        ? SafeDom.element(document, 'div', { className: 'achievement-no-data', text: SHORT_NOTE, title: LONG_NOTE }) : null
-                ].filter(Boolean)));
-                return card;
-            });
-            grid.replaceChildren(...(cards.length ? cards : [SafeDom.element(document, 'div', {
-                className: 'achievement-empty',
-                text: 'No games match this view. Scan local files or add a local source from a game page.'
-            })]));
-        }
+            document.getElementById('achievementBrowseCollapse').hidden = browseLimit <= BROWSE_PAGE;
+        };
+        hubPanes.games.draw = () => redrawList(document.getElementById('achievementGameGrid'), rows.length ? rows.map(gameCardElement) : [SafeDom.element(document, 'div', {
+            className: `achievement-empty${tracked.length ? '' : ' is-first'}`,
+            text: tracked.length ? 'No games match this view. Scan local files or add a local source from a game page.'
+                : 'Unlocks and locked achievements from your library will show up here after a local scan.'
+        })]);
+        hubPanes.browse.fresh = hubPanes.games.fresh = false;
+        drawHubPane();
         applyHubView(false);
         renderImportReport();
+        if (options && options.warming) return; // drawn before it is opened: nothing is looked up yet
         queueMissingSteamSchema();
         scheduleBackToTopUpdate();
+    }
+
+    function drawHubPane() {
+        const pane = hubPanes[hubView];
+        if (pane.fresh) return;
+        pane.fresh = true;
+        pane.draw();
     }
 
     function applyHubView(animate) {
@@ -495,6 +561,7 @@
         const next = nextView === 'games' ? 'games' : 'browse';
         if (next === hubView) return;
         hubView = next;
+        drawHubPane();
         applyHubView(true);
     }
 
@@ -707,11 +774,11 @@
             SafeDom.element(document, 'span', { className: 'gp-achievement-summary-copy' }, [
                 SafeDom.element(document, 'span', { className: 'gp-achievement-eyebrow', text: 'Achievements' }),
                 SafeDom.element(document, 'strong', { text: summaryLine }),
-                SafeDom.element(document, 'span', { className: 'gp-achievement-mini-track' }, [progressFill]),
+                summary.total ? SafeDom.element(document, 'span', { className: 'gp-achievement-mini-track' }, [progressFill]) : null,
                 noUnlockData ? SafeDom.element(document, 'span', { className: 'gp-achievement-hint', text: SHORT_NOTE }) : null
             ]),
             preview,
-            SafeDom.element(document, 'span', { className: 'gp-achievement-caret', text: '⌄' })
+            SafeDom.element(document, 'span', { className: 'gp-achievement-caret' }, [themedIconElement('chevron-right')])
         );
         const body = SafeDom.element(document, 'div', { className: 'gp-achievement-body', id: bodyId });
         body.hidden = !expanded;
@@ -766,8 +833,17 @@
         }
         body.append(sourceList);
         const itemList = SafeDom.element(document, 'div', { className: 'gp-achievement-list' });
-        if (visibleItems.length) itemList.append(...visibleItems.map(item => itemRowElement(item, game)));
-        else itemList.append(SafeDom.element(document, 'div', {
+        // Rows are made when the list is opened: first what can be seen, the rest once it stands still.
+        let rowsMade = !visibleItems.length;
+        const makeRows = () => {
+            if (rowsMade) return;
+            rowsMade = true;
+            const rows = items => itemList.append(...items.map(item => itemRowElement(item, game)));
+            rows(visibleItems.slice(0, 40));
+            if (visibleItems.length > 40) setTimeout(() => rows(visibleItems.slice(40)), 700);
+        };
+        if (expanded) makeRows();
+        if (!visibleItems.length) itemList.append(SafeDom.element(document, 'div', {
             className: 'achievement-empty',
             text: sortedItems.length ? 'No achievements match this filter.' : trackingEnabled() ? 'Launch the game, scan local files, or add a local source.' : 'Turn tracking back on in Settings → Social to scan for achievements.'
         }));
@@ -778,13 +854,20 @@
         shell.append(summaryButton, body);
         panel.replaceChildren(shell);
         panel.querySelector('.gp-achievement-summary')?.addEventListener('click', () => {
-            if (expanded) expandedGamePanels.delete(gameKey); else expandedGamePanels.add(gameKey);
-            renderGamePanel(gameIndex);
+            const open = !expandedGamePanels.has(gameKey);
+            if (open) { expandedGamePanels.add(gameKey); makeRows(); } else expandedGamePanels.delete(gameKey);
+            window.SailMotion.resize(shell, () => {
+                shell.classList.toggle('is-expanded', open);
+                summaryButton.setAttribute('aria-expanded', String(open));
+                body.hidden = !open;
+            }, { keep: open ? null : body });
         });
         panel.querySelectorAll('[data-achievement-filter]').forEach(button => {
             button.addEventListener('click', () => {
-                gamePanelFilters.set(gameKey, button.dataset.achievementFilter || 'all');
-                renderGamePanel(gameIndex);
+                const chosen = button.dataset.achievementFilter || 'all';
+                gamePanelFilters.set(gameKey, chosen);
+                window.SailMotion.resize(panel, () => renderGamePanel(gameIndex));
+                panel.querySelector(`[data-achievement-filter="${chosen}"]`).focus({ preventScroll: true });
             });
         });
         panel.querySelectorAll('[data-achievement-action]').forEach(button => {
@@ -1050,7 +1133,7 @@
                 const target = event.target.closest('[data-achievement-open]');
                 if (!target || !view.contains(target)) return;
                 const index = Number(target.getAttribute('data-achievement-open'));
-                if (Number.isInteger(index)) window.achievementOpenGame(index);
+                if (Number.isInteger(index)) window.achievementOpenGame(index, target.querySelector('.achievement-game-art, .ach-close-art'));
             });
             view.addEventListener('keydown', event => {
                 if (event.key !== 'Enter' && event.key !== ' ') return;
@@ -1058,7 +1141,7 @@
                 if (!target || !view.contains(target)) return;
                 event.preventDefault();
                 const index = Number(target.getAttribute('data-achievement-open'));
-                if (Number.isInteger(index)) window.achievementOpenGame(index);
+                if (Number.isInteger(index)) window.achievementOpenGame(index, target.querySelector('.achievement-game-art, .ach-close-art'));
             });
         }
     }
@@ -1090,6 +1173,9 @@
     ipc.on('achievements-updated', (_event, payload) => handleUpdate(payload || {}));
 
     window.SailAchievements = {
+        itemImage: itemImageElement,
+        itemName: item => displayName(item, item.hidden && !item.unlocked),
+        recentUnlocks: () => collectRecentUnlocks(),
         addSource,
         initialize,
         progressBadgeElement,

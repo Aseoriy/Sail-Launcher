@@ -296,10 +296,13 @@ function uniqueArray(value, path, max, itemReader) {
     const seen = new Set();
     value.forEach((item, index) => {
         const next = itemReader(item, `${path}[${index}]`);
-        const key = typeof next === 'string' ? next.toLocaleLowerCase('en-US') : JSON.stringify(next);
+        output.push(next);
+        // Entries with an id are compared by it (assertUniqueIds, which every such list goes through): writing out
+        // whole games here again on each level was most of the cost of saving a large library.
+        if (next && typeof next === 'object' && typeof next.id === 'string') return;
+        const key = typeof next === 'string' ? next.toLowerCase() : JSON.stringify(next);
         if (seen.has(key)) fail(`${path}[${index}]`, 'Duplicate entries are forbidden');
         seen.add(key);
-        output.push(next);
     });
     return output;
 }
@@ -567,7 +570,7 @@ function validatePreset(value, path) {
 function assertUniqueIds(items, path) {
     const seen = new Set();
     items.forEach((item, index) => {
-        const key = item.id.toLocaleLowerCase('en-US');
+        const key = item.id.toLowerCase();
         if (seen.has(key)) fail(`${path}[${index}].id`, 'Duplicate IDs are forbidden');
         seen.add(key);
     });

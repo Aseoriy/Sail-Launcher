@@ -119,7 +119,7 @@ function collectBrowsableAchievements(gameList, options = {}) {
     const sort = String(options.sort || 'recent');
     const rows = [];
     (Array.isArray(gameList) ? gameList : []).forEach((game, gameIndex) => {
-        const data = normalizeAchievementData(game && game.achievementData, game && game.steamAppId);
+        const data = options.dataOf ? options.dataOf(game) : normalizeAchievementData(game && game.achievementData, game && game.steamAppId);
         if (!data || !data.items.length) return;
         const summary = summarizeAchievementData(data);
         data.items.forEach(item => {

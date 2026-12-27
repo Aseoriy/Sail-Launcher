@@ -1581,10 +1581,8 @@ class AccountService {
             .from('launcher_profiles')
             .select('id,name');
         if (error) throw error;
-        const target = (data || []).find(item =>
-            item.id === profileId ||
-            String(item.name || '').toLowerCase() === String(profileName || '').toLowerCase()
-        );
+        const target = (data || []).find(item => item.id === profileId)
+            || (data || []).find(item => String(item.name || '').toLowerCase() === String(profileName || '').toLowerCase());
         if (!target) return { deleted: false };
         await this.sailCloud.deleteProfile(target.id);
         if (this.artifactBytesCache) this.artifactBytesCache.clear();

@@ -45,12 +45,12 @@ html &.sl-opt-colors { background: #2d333c !important; }
 button:not(.outline):not(.nav-arrow):not(.titlebar-btn):not(.sl-gear) { border-radius: 2px !important; box-shadow: none !important; }
 button.outline { border-radius: 2px !important; }
 /* Links styled as buttons (for example in the account window) have no colour of their own in Sail. */
-a.outline { color: #1a9fff; border: 1px solid #454c57; border-radius: 2px !important; }
+a.outline { color: var(--sl-accent); border: 1px solid #454c57; border-radius: 2px !important; }
 a.outline:hover { color: #fff; background: rgba(255, 255, 255, .06); }
 
 /* Cover grid */
 #gameGrid { gap: 14px; }
-.game-card { border-radius: 2px !important; box-shadow: none !important; border: 1px solid rgba(255, 255, 255, .06) !important; background: #1c212b !important; transition: transform .18s ease, box-shadow .18s ease; }
+.game-card { border-radius: 2px !important; box-shadow: none !important; border: 1px solid rgba(255, 255, 255, .06) !important; background: var(--sl-art) !important; transition: transform .18s ease, box-shadow .18s ease; }
 /* Sail's tile-shape setting targets #gameGrid .game-card; the layout's own corners win over it. */
 #gameGrid .game-card { border-radius: 2px !important; }
 .game-card:hover { transform: scale(1.035) !important; box-shadow: 0 8px 24px rgba(0, 0, 0, .55) !important; z-index: 2; }
@@ -70,12 +70,12 @@ a.outline:hover { color: #fff; background: rgba(255, 255, 255, .06); }
 #gpStopBtn { height: 46px; border-radius: 2px !important; }
 /* Sail's stats strip (6.1+): Steam's square, dark boxes. */
 .gp-stats { border-radius: 2px !important; gap: 1px; background: rgba(255, 255, 255, .06) !important; border: 1px solid rgba(255, 255, 255, .06) !important; }
-.gp-stat { background: #1f242c !important; }
-.gp-stat-label { color: #8f98a0; opacity: 1; letter-spacing: .05em; }
-.gp-stat-value { color: #dcdedf; font-weight: 500; }
+.gp-stat { background: color-mix(in srgb, var(--sl-art) 70%, var(--sl-surface-strong)) !important; }
+.gp-stat-label { color: var(--sl-muted); opacity: 1; letter-spacing: .05em; }
+.gp-stat-value { color: var(--sl-text-bright); font-weight: 500; }
 .gp-stat-bar, .gp-stat-bar > span { border-radius: 0 !important; }
-.gp-stat-bar > span { background: #1a9fff !important; }
-.gp-expandable-header { color: #66c0f4; font-size: 13px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+.gp-stat-bar > span { background: var(--sl-accent) !important; }
+.gp-expandable-header { color: var(--sl-accent-2); font-size: 13px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
 
 /* Properties window and profile page details. */
 &.sl-props-on #gameSettingsModal .modal-content { background: #2d333c !important; border-color: #14181f !important; }
@@ -83,4 +83,4 @@ a.outline:hover { color: #fff; background: rgba(255, 255, 255, .06); }
 .sl-pf-btn.is-primary:hover { background: linear-gradient(90deg, #47b0ff, #1a8ae6) !important; filter: none; }
 .sl-pf-hero::before { background: var(--sl-pf-bg, linear-gradient(135deg, #1a9fff55, #242830)) center / cover; }
 .sl-pf-hero::after { background: linear-gradient(180deg, rgba(23, 29, 36, .3), rgba(45, 51, 60, .96)); }
-.sl-pf-sub { color: #aab3be; }
+.sl-pf-sub { color: var(--sl-text); }

@@ -145,6 +145,7 @@ class AchievementService {
         // Achievement data objects are replaced, never edited, so lookups are indexed once per object.
         this.artworkIndexes = new WeakMap();
         this.signatures = new Map();
+        this.dueScans = new Set();
         this.watchers = new Map();
         this.refreshTimers = new Map();
         this.notificationsEnabled = true;
@@ -239,16 +240,26 @@ class AchievementService {
             if (!incoming.has(gameId)) this.removeGame(gameId);
         }
         this.games = incoming;
+        // A newer library can arrive while this one is still being scanned; games not reached yet stay due.
+        for (const gameId of this.dueScans) if (!incoming.has(gameId)) this.dueScans.delete(gameId);
 
         if (!this.trackingEnabled) return { updates: [], errors: [], disabled: true };
 
         const updates = [];
         const errors = [];
-        for (const game of this.games.values()) {
+        for (const game of incoming.values()) {
             if (!game.localScanConfigured && !game.exePath && !game.installFolder && !game.achievementSources.length) continue;
             const previousGame = previousGames.get(game.id);
-            if (!payload.forceScan && previousGame
-                && watchConfigurationKey(previousGame) === watchConfigurationKey(game)) continue;
+            if (payload.forceScan || !previousGame
+                || watchConfigurationKey(previousGame) !== watchConfigurationKey(game)) this.dueScans.add(game.id);
+        }
+        for (const game of incoming.values()) {
+            if (!this.dueScans.has(game.id)) continue;
+            // Let the rest of Sail answer between two games, and stop for games that were removed meanwhile.
+            await new Promise(resolve => setImmediate(resolve));
+            if (this.disposed || this.games !== incoming) break;
+            if (!this.trackingEnabled || !incoming.has(game.id)) continue;
+            this.dueScans.delete(game.id);
             try {
                 const result = await this.scanGame(game.id, { force: true, emit: false, notify: false, trackDiff: false });
                 if (result && result.changed) updates.push({ gameId: game.id, data: result.data });

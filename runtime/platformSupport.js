@@ -13,11 +13,11 @@ const LOCAL_HANDLES = new Set([
     'profiles-update', 'profiles-delete', 'profiles-unlock', 'profiles-switch',
     'profiles-create-library', 'profiles-switch-library', 'profiles-create-preset',
     'profiles-switch-preset', 'authority-get-game-status',
-    'downloaded-game-uninstall-status', 'authority-get-device-root-status', 'linux-storage-summary', 'linux-storage-open', 'linux-storage-clear-cache', 'activity-set-idle-minutes', 'onboarding-state', 'onboarding-finish', 'onboarding-hide-rerun', 'fun-spin-cat'
+    'downloaded-game-uninstall-status', 'authority-get-device-root-status', 'local-location', 'linux-storage-summary', 'linux-storage-open', 'linux-storage-clear-cache', 'activity-set-idle-minutes', 'onboarding-state', 'onboarding-finish', 'onboarding-hide-rerun', 'fun-spin-cat'
 ]);
 const LOCAL_EVENTS = new Set([
     'set-exit-behavior', 'set-devtools-setting', 'window-min',
-    'window-fullscreen-toggle', 'window-set-fullscreen', 'window-close',
+    'window-fullscreen-toggle', 'window-set-fullscreen', 'window-close', 'window-leave-finished',
     'move-to-display-fullscreen', 'exit-sync-completed', 'exit-sync-failed',
     'show-game-context', 'restart-app', 'set-ui-language'
 ]);
@@ -109,16 +109,16 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
         'compatibility-dismiss-setup', 'proton-launch-log', 'proton-installation-status', 'proton-prerequisites',
         'proton-run-installer', 'proton-installation-cancel', 'proton-check-online-prerequisites',
         'proton-install-online-prerequisites', 'proton-cancel-online-prerequisites', 'proton-first-launch-plan', 'proton-first-launch-begin',
-        'game-exe-icon', 'game-install-size', 'authority-configure-steam', 'steam-play-stop']);
+        'game-exe-icon', 'game-mod-folder', 'game-install-size', 'authority-configure-steam', 'steam-play-stop']);
     const downloadHandles = new Set(['download-game', 'download-queue-load', 'download-queue-save', 'cancel-download', 'pick-download-folder', 'linux-download-import', 'linux-download-list', 'linux-download-adopt', 'linux-download-status', 'linux-download-configure', 'linux-download-open', 'linux-download-resume', 'linux-download-discard', 'get-download-quarantine-summary', 'clear-download-quarantine', 'open-download-quarantine', 'pause-download', 'open-folder-capability', 'uninstall-downloaded-game', 'debrid-validate',
         // Download settings: the built-in browser's ad blocking and the resolver/browser cache work on Linux too.
         'set-adblock', 'get-download-cache-size', 'clear-cache']);
     // Debrid services (TorBox, Real-Debrid...) belong to downloads; their settings arrive as events.
     const downloadEvents = new Set(['set-debrid-config', 'set-debrid-cache-enabled', 'set-download-speed-limit', 'set-pixeldrain-proxies', 'set-downloads-held']);
-    const discordHandles = new Set(['set-rpc-setting', 'update-rpc']);
+    const discordHandles = new Set(['set-rpc-setting', 'update-rpc', 'discord-friends']);
     const achievementHandles = new Set(['achievements-import-steam', 'achievements-import-steam-schema', 'achievements-pick-source', 'achievements-read-artwork',
         'achievements-refresh-local', 'achievements-remove-source', 'achievements-review-source', 'achievements-set-library', 'achievements-set-preferences']);
-    const workshopHandles = new Set(['search-steam-workshop', 'download-workshop-item']);
+    const workshopHandles = new Set(['search-steam-workshop', 'download-workshop-item', 'nexus-mods']);
     const pluginHandles = new Set(['hub-download-file', 'extract-zip', 'extract-rar', 'extract-7z', 'create-zip', 'open-file-dialog', 'save-file-dialog']);
     const accountHandles = new Set(['account-alert-admin-state', 'account-change-password', 'account-delete-remote-profile', 'account-list-remote',
         'account-password-verification', 'account-publish-alert', 'account-publish-update-directive', 'account-list-update-directives',
@@ -190,7 +190,7 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
                 const steamMetadata = channel === 'remote-data' && support.features.steamMetadata?.available
                     && ['steam.searchApps', 'steam.storeSearch', 'steam.appDetails', 'steam.storeItems'].includes(args[0]?.operation);
                 const sourceMetadata = channel === 'remote-data' && support.features.downloads.available
-                    && ['source.search', 'source.detail', 'source.fitgirlCovers'].includes(args[0]?.operation);
+                    && ['source.prepare', 'source.latest', 'source.search', 'source.detail', 'source.fitgirlCovers'].includes(args[0]?.operation);
                 if (!allowed(channel) && !steamMetadata && !sourceMetadata) throw unsupportedError(channel, reason(channel));
                 return handler(event, ...args);
             });

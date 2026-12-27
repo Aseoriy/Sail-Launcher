@@ -25,7 +25,7 @@ function startOfDay(ms) {
 }
 
 // "Today", "Yesterday", "3 days ago", "2 weeks ago", then the date.
-function lastPlayedText(when, now = Date.now()) {
+function lastPlayedText(when, now = Date.now(), locale = undefined) {
     const time = Number(when) || 0;
     if (!time) return '';
     const days = Math.round((startOfDay(now) - startOfDay(time)) / DAY);
@@ -38,7 +38,7 @@ function lastPlayedText(when, now = Date.now()) {
     }
     const date = new Date(time);
     const sameYear = date.getFullYear() === new Date(now).getFullYear();
-    return date.toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' } : { dateStyle: 'medium' });
+    return date.toLocaleDateString(locale, sameYear ? { month: 'short', day: 'numeric' } : { dateStyle: 'medium' });
 }
 
 module.exports = { lastPlayedText, recentlyPlayed };

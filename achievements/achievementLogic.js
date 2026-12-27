@@ -144,7 +144,22 @@ function mergeItemsIntoIndex(index, incomingItems) {
     return becameSynthetic;
 }
 
+// The same few thousand icon links are checked again whenever a page is drawn, so the answers are remembered.
+const MAX_KNOWN_ICON_URLS = 50000;
+const knownIconUrls = new Map();
 function normalizeIconUrl(value) {
+    if (value === null || value === undefined || value === '') return null;
+    if (typeof value !== 'string') return checkedIconUrl(value);
+    let url = knownIconUrls.get(value);
+    if (url === undefined) {
+        url = checkedIconUrl(value);
+        if (knownIconUrls.size >= MAX_KNOWN_ICON_URLS) knownIconUrls.clear();
+        knownIconUrls.set(value, url);
+    }
+    return url;
+}
+
+function checkedIconUrl(value) {
     const text = cleanText(value);
     if (!text) return null;
     try {
