@@ -76,6 +76,13 @@ async function listFiles(folder) {
     return found;
 }
 
+const TEXT_FILE = /\.(?:ini|cfg|conf|config|txt|json|xml|ya?ml|toml|lua|properties)$/i;
+async function fileHash(file) {
+    const hash = crypto.createHash('sha256');
+    for await (const chunk of fs.createReadStream(file, { highWaterMark: 1024 * 1024 })) hash.update(chunk);
+    return hash.digest('hex');
+}
+
 class ModStore {
     constructor(root) {
         this.root = path.resolve(root);
@@ -170,6 +177,13 @@ class ModStore {
         await this.tidy(moves.map(([from]) => from));
         await this.drop(temp);
     }
+    // The game's update can have replaced a file a mod had replaced. Then the file there is the game's newer one, and the
+    // kept old one must not come back. Settings a person changed are not that: those are text.
+    async replacedByGame(entry, file) {
+        if (!entry.enabled || !file.backup || !file.hash || TEXT_FILE.test(file.path)) return false;
+        const at = this.at(file.path);
+        try { return (await fs.promises.stat(at)).size !== file.size || await fileHash(at) !== file.hash; } catch (_) { return false; }
+    }
     newTemp() { return 'temp-' + crypto.randomBytes(6).toString('hex'); }
 
     list() { return this.run(async () => (await this.recover(await this.read())).mods); }
@@ -196,6 +210,11 @@ class ModStore {
             const stepped = new Set(), backups = new Map();
             if (old) for (const file of old.files) {
                 if (file.keep) continue;
+                if (await this.replacedByGame(old, file)) {
+                    // Now the game's own file; the older one kept for it goes.
+                    if (await exists(this.at(`${HOME}/backup/${file.path}`))) moves.push([`${HOME}/backup/${file.path}`, `${HOME}/${temp}/older/${file.path}`]);
+                    continue;
+                }
                 const place = old.enabled ? file.path : `${HOME}/off/${old.dir}/${file.path}`;
                 if (await exists(this.at(place))) moves.push([place, `${HOME}/${temp}/old/${file.path}`]);
                 if (!old.enabled) continue;
@@ -215,6 +234,8 @@ class ModStore {
                     moves.push([file.path, `${HOME}/backup/${file.path}`]);
                     record.backup = true;
                 } else if (backups.has(name)) { record.backup = true; backups.delete(name); }
+                record.size = (await fs.promises.stat(file.source)).size;
+                record.hash = await fileHash(file.source);
                 copies.push({ source: file.source, to: `${HOME}/${temp}/new/${file.path}` });
                 moves.push([`${HOME}/${temp}/new/${file.path}`, file.path]);
             }
@@ -226,7 +247,7 @@ class ModStore {
         });
     }
 
-    async switchMoves(entry, on) {
+    async switchMoves(entry, on, temp, replaced) {
         const moves = [];
         for (const file of entry.files) {
             if (file.keep) continue;
@@ -238,6 +259,9 @@ class ModStore {
                     moves.push([file.path, backup]);
                 }
                 moves.push([off, file.path]);
+            } else if (await this.replacedByGame(entry, file)) {
+                if (await exists(this.at(backup))) moves.push([backup, `${HOME}/${temp}/older/${file.path}`]);
+                replaced.push(file.path); // the mod's own copy is gone, so the file is no longer the mod's
             } else {
                 if (await exists(this.at(file.path))) moves.push([file.path, off]);
                 if (file.backup && await exists(this.at(backup))) moves.push([backup, file.path]);
@@ -250,9 +274,9 @@ class ModStore {
         return this.run(async () => {
             const state = await this.recover(await this.read());
             const change = state.mods.filter(entry => ids.includes(entry.id) && entry.enabled !== on);
-            const moves = [];
-            for (const entry of change) moves.push(...await this.switchMoves(entry, on));
-            await this.change(state, { temp: this.newTemp(), moves }, next => { for (const entry of change) entry.enabled = on; if (paused !== undefined) next.paused = paused; });
+            const moves = [], replaced = [], temp = this.newTemp();
+            for (const entry of change) moves.push(...await this.switchMoves(entry, on, temp, replaced));
+            await this.change(state, { temp, moves }, next => { for (const entry of change) { entry.enabled = on; entry.files = entry.files.filter(file => !replaced.includes(file.path)); } if (paused !== undefined) next.paused = paused; });
         });
     }
     paused() { return this.run(async () => (await this.read()).paused || null); }
@@ -265,6 +289,10 @@ class ModStore {
             const moves = [];
             for (const entry of gone) for (const file of entry.files) {
                 if (file.keep) continue;
+                if (await this.replacedByGame(entry, file)) {
+                    if (await exists(this.at(HOME, 'backup', file.path))) moves.push([`${HOME}/backup/${file.path}`, `${HOME}/${temp}/older/${file.path}`]);
+                    continue;
+                }
                 const place = entry.enabled ? file.path : `${HOME}/off/${entry.dir}/${file.path}`;
                 if (await exists(this.at(place))) moves.push([place, `${HOME}/${temp}/${entry.dir}/${file.path}`]);
                 if (entry.enabled && file.backup && await exists(this.at(HOME, 'backup', file.path))) moves.push([`${HOME}/backup/${file.path}`, file.path]);

@@ -1,4 +1,5 @@
 'use strict';
+const { isSailHubFileUrl } = require('../security/navigationPolicy');
 
 const crypto = require('node:crypto');
 
@@ -27,6 +28,7 @@ function parseProtocolUrl(raw) {
         if (/[\u0000-\u001f\u007f]/.test(decodeURIComponent(values.url))) return null;
         const file = new URL(values.url);
         if (file.protocol !== 'https:' || file.username || file.password || file.hash || (file.port && file.port !== '443')) return null;
+        if (!isSailHubFileUrl(file.href)) return null;
         return { action, fileUrl: file.href };
     } catch (_) { return null; }
 }

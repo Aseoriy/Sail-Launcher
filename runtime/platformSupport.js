@@ -2,6 +2,7 @@
 
 const { LOCAL_DIALOG_CHANNELS } = require('./localDesktop');
 const { IMAGE_LINK_CHANNEL } = require('./imageLinks');
+const { COVER_SEARCH_CHANNEL } = require('./steamGridDb');
 
 const NATIVE_SCRIPT_UNAVAILABLE_REASON = 'Native script launchers are unavailable until the installed supervisor supports script-relative execution. Choose a native ELF executable if the game provides one. Existing local setup has not been changed.';
 
@@ -9,11 +10,11 @@ const LOCAL_HANDLES = new Set([
     'platform-get-support', 'get-user-data', 'get-common-paths', 'get-displays',
     'get-system-specs', 'get-auto-launch', 'desktop-protocol-ready', 'desktop-protocol-ack', 'account-get-state',
     'profiles-bootstrap', 'profiles-get-state', 'profiles-load-active',
-    'profiles-capture-active', 'profiles-remove-game', 'profiles-create',
+    'profiles-capture-active', 'profiles-remove-game', 'profiles-find-removed-game', 'profiles-restore-removed-game', 'profiles-create',
     'profiles-update', 'profiles-delete', 'profiles-unlock', 'profiles-switch',
     'profiles-create-library', 'profiles-switch-library', 'profiles-create-preset',
     'profiles-switch-preset', 'authority-get-game-status',
-    'downloaded-game-uninstall-status', 'authority-get-device-root-status', 'local-location', 'linux-storage-summary', 'linux-storage-open', 'linux-storage-clear-cache', 'activity-set-idle-minutes', 'onboarding-state', 'onboarding-finish', 'onboarding-hide-rerun', 'fun-spin-cat'
+    'downloaded-game-uninstall-status', 'authority-get-device-root-status', 'local-location', 'show-game-local-file', 'linux-storage-summary', 'linux-storage-open', 'linux-storage-clear-cache', 'activity-set-idle-minutes', 'onboarding-state', 'onboarding-finish', 'onboarding-hide-rerun', 'fun-spin-cat', 'problem-report-prepare', 'problem-report-send'
 ]);
 const LOCAL_EVENTS = new Set([
     'set-exit-behavior', 'set-devtools-setting', 'window-min',
@@ -109,8 +110,8 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
         'compatibility-dismiss-setup', 'proton-launch-log', 'proton-installation-status', 'proton-prerequisites',
         'proton-run-installer', 'proton-installation-cancel', 'proton-check-online-prerequisites',
         'proton-install-online-prerequisites', 'proton-cancel-online-prerequisites', 'proton-first-launch-plan', 'proton-first-launch-begin',
-        'game-exe-icon', 'game-mod-folder', 'game-install-size', 'authority-configure-steam', 'steam-play-stop']);
-    const downloadHandles = new Set(['download-game', 'download-queue-load', 'download-queue-save', 'cancel-download', 'pick-download-folder', 'linux-download-import', 'linux-download-list', 'linux-download-adopt', 'linux-download-status', 'linux-download-configure', 'linux-download-open', 'linux-download-resume', 'linux-download-discard', 'get-download-quarantine-summary', 'clear-download-quarantine', 'open-download-quarantine', 'pause-download', 'open-folder-capability', 'uninstall-downloaded-game', 'debrid-validate',
+        'game-exe-icon', 'game-mod-folder', 'game-install-size', 'game-local-locations', 'authority-configure-steam', 'steam-play-stop']);
+    const downloadHandles = new Set(['download-game', 'download-queue-load', 'download-queue-save', 'cancel-download', 'pick-download-folder', 'linux-download-import', 'linux-download-list', 'linux-download-adopt', 'linux-download-status', 'linux-download-configure', 'linux-download-open', 'linux-download-resume', 'linux-download-discard', 'get-download-quarantine-summary', 'clear-download-quarantine', 'open-download-quarantine', 'pause-download', 'get-download-link-health', 'open-folder-capability', 'uninstall-downloaded-game', 'debrid-validate',
         // Download settings: the built-in browser's ad blocking and the resolver/browser cache work on Linux too.
         'set-adblock', 'get-download-cache-size', 'clear-cache']);
     // Debrid services (TorBox, Real-Debrid...) belong to downloads; their settings arrive as events.
@@ -121,16 +122,18 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
     const workshopHandles = new Set(['search-steam-workshop', 'download-workshop-item', 'nexus-mods']);
     const pluginHandles = new Set(['hub-download-file', 'extract-zip', 'extract-rar', 'extract-7z', 'create-zip', 'open-file-dialog', 'save-file-dialog']);
     const accountHandles = new Set(['account-alert-admin-state', 'account-change-password', 'account-delete-remote-profile', 'account-list-remote',
-        'account-password-verification', 'account-publish-alert', 'account-publish-update-directive', 'account-list-update-directives',
+        'account-password-verification', 'account-publish-alert', 'account-list-alerts', 'account-update-alert',
+        'account-set-alert-active', 'account-delete-alert', 'account-delete-update-directive', 'account-publish-update-directive', 'account-list-update-directives',
         'account-set-update-directive-active','account-reset-password', 'account-sign-in', 'account-sign-out', 'account-sign-up',
         'account-request-verification', 'account-change-username', 'account-sign-out-everywhere', 'account-delete', 'account-export-data',
         'account-devices-list', 'account-device-rename', 'account-device-forget', 'account-dismiss-signed-out-notice',
         'account-upload-avatar', 'account-upsert-remote', 'account-cloud-delete-file', 'account-cloud-disconnect', 'account-cloud-download-file',
-        'account-cloud-link-start', 'account-cloud-list-files', 'account-cloud-list-versions', 'account-cloud-storage-status', 'account-cloud-upload-file',
-        'account-cloud-sync-bases', 'account-cloud-adopt-sync-base',
+        'account-cloud-link-start', 'account-cloud-list-files', 'account-cloud-list-versions', 'account-cloud-storage-status', 'account-cloud-covers', 'account-cloud-upload-file',
+        'account-cloud-sync-bases', 'account-cloud-adopt-sync-base', 'account-cloud-keep-this-pc',
         'profiles-clear-avatar', 'profiles-set-avatar', 'profiles-clear-protected-settings', 'profiles-export-control-plane', 'profiles-merge-control-plane',
         'profiles-export-local-backup-file', 'profiles-import-local-backup-file', 'profiles-export-portable-file', 'profiles-import-portable-file',
-        'profiles-create-portable-download-transfer', 'profiles-create-portable-upload-transfer', 'profiles-import-portable-transfer']);
+        'profiles-create-portable-download-transfer', 'profiles-create-portable-upload-transfer', 'profiles-import-portable-transfer',
+        'profiles-compare-portable-transfer', 'profiles-cloud-import-backups', 'profiles-restore-cloud-import-backup']);
     const recoveryHandles = new Set(['kill-game-process', 'runtime-recovery-state', 'runtime-session-pending', 'runtime-session-acknowledge']);
     const saveHandles = new Set(['authority-select-filesystem', 'authority-configure-filesystem', 'authority-review-filesystem',
         'authority-filesystem-newest-mtime', 'detect-saves-ludusavi', 'detect-saves-auto', 'scan-game-saves', 'zip-save-to-drive',
@@ -139,9 +142,9 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
     // Download staging is shared by Sail Cloud and provider restores.
     const cloudSaveHandles = new Set(['cloud-zip-folder', 'cloud-extract-zip', 'cloud-create-download-transfer']);
     const cloudProviderHandles = new Set(['cloud-link-account', 'cloud-cancel-link', 'cloud-mediafire-login', 'cloud-unlink-account', 'cloud-get-status',
-        'cloud-upload-save', 'cloud-list-versions', 'cloud-download-save']);
+        'cloud-upload-save', 'cloud-list-versions', 'cloud-download-save', 'cloud-covers']);
     // Scan-then-pick imports: the main process refuses Epic and GOG on Linux itself.
-    const discoveryHandles = new Set(['import-steam-games', 'import-scan-games', 'import-selected-games', 'steam-play-data-scan', 'steam-play-data-import']);
+    const discoveryHandles = new Set(['import-steam-games', 'import-scan-games', 'import-selected-games', 'steam-play-data-scan', 'steam-play-data-import', 'uninstall-store-game']);
     const shortcutHandles = new Set(['create-shortcut']);
     const protocolHandles = new Set(['desktop-protocol-status', 'desktop-register-protocol']);
     const autostartHandles = new Set(['get-autostart', 'set-autostart']);
@@ -164,8 +167,9 @@ function createSupportedIpcRegistrar(ipcMain, authorize, support) {
         || (support.features.selfUpdate.available && updateHandles.has(channel))
         || (support.features.localDialogs.available && dialogHandles.has(channel))
         || (support.features.externalLinks.available && channel === 'open-url')
-        // A cover or folder icon from a link goes with picking one from a file.
-        || (support.features.localDialogs.available && channel === IMAGE_LINK_CHANNEL);
+        // A cover or folder icon from a link, or found on SteamGridDB, goes with picking one from a file.
+        || (support.features.localDialogs.available && channel === IMAGE_LINK_CHANNEL)
+        || (support.features.localDialogs.available && channel === COVER_SEARCH_CHANNEL);
     const reason = channel => nativeHandles.has(channel) ? support.features.nativeGames.reason :
         accountHandles.has(channel) ? support.features.accounts.reason :
         discordHandles.has(channel) ? support.features.discord.reason :

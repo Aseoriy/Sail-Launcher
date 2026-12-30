@@ -77,6 +77,8 @@ function laneGlobalArgs(key) {
     return args;
 }
 
+const isTorrent = file => file.kind === 'magnet' || file.kind === 'torrent';
+
 // Per-download options. `target` is { dir, out } already worked out by the caller.
 function downloadOptions(file, target, userAgent) {
     const connections = Math.max(1, Math.min(16, Number(file.maxConn) || 16));
@@ -98,7 +100,7 @@ function downloadOptions(file, target, userAgent) {
         'user-agent': userAgent
     };
     if (target.out) options.out = target.out;
-    if (file.kind === 'magnet') Object.assign(options, { 'seed-time': '0', 'bt-stop-timeout': '180', 'bt-max-peers': '80' });
+    if (isTorrent(file)) Object.assign(options, { 'seed-time': '0', 'bt-stop-timeout': '180', 'bt-max-peers': String(file.maxPeers || 80) });
     const headers = Array.isArray(file.headers) ? file.headers.filter(Boolean).map(String)
         : file.headers && file.headers.Cookie ? ['Cookie: ' + file.headers.Cookie] : [];
     if (headers.length) options.header = headers;
@@ -224,6 +226,7 @@ class Aria2Daemon {
     }
 
     async addUri(uris, options) { await this.ensureStarted(); return this.call('addUri', [uris, options]); }
+    async addTorrent(data, options) { await this.ensureStarted(); return this.call('addTorrent', [data, [], options]); }
     tellStatus(gid) {
         return this.call('tellStatus', [gid, ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'errorCode', 'errorMessage', 'followedBy', 'numSeeders', 'connections']]);
     }
@@ -266,7 +269,7 @@ class Aria2DaemonPool {
         const key = laneKey(file);
         let daemon = this.lanes.get(key);
         if (!daemon) {
-            daemon = new Aria2Daemon({ ...this.options, speedLimit: this.speedLimit, extraArgs: laneGlobalArgs(key) });
+            daemon = new Aria2Daemon({ ...this.options, speedLimit: this.speedLimit, extraArgs: [...(this.options.extraArgs || []), ...laneGlobalArgs(key)] });
             this.lanes.set(key, daemon);
         }
         return daemon;
@@ -291,7 +294,8 @@ class Aria2DaemonPool {
 async function runDownload({ pool, file, target, userAgent, ctl, onProgress, onTotal, pollMs = DEFAULT_POLL_MS }) {
     const daemon = pool.lane(file);
     const uri = String(file.url);
-    let gid = await daemon.addUri([uri], downloadOptions(file, target, userAgent));
+    const settings = downloadOptions(file, target, userAgent);
+    let gid = await (file.torrentData ? daemon.addTorrent(file.torrentData, settings) : daemon.addUri([uri], settings));
     // A file that starts while a game is running waits paused, like the rest.
     const holdIfNeeded = async () => { if (pool.held) { try { await daemon.call('forcePause', [gid]); } catch (_) {} } };
     await holdIfNeeded();
@@ -299,7 +303,7 @@ async function runDownload({ pool, file, target, userAgent, ctl, onProgress, onT
     const stop = () => { stopped = true; return daemon.remove(gid); };
     ctl.proc = { kill: () => { stop().catch(() => {}); }, rpc: true };
     if (ctl.cancelled || ctl.paused) await stop();
-    const startingLabel = file.kind === 'magnet'
+    const startingLabel = isTorrent(file)
         ? 'Connecting to torrent peers and fetching file metadata…'
         : 'Connecting to the host and preparing the file…';
     try { onProgress({ phase: 'starting', percent: 0, label: startingLabel }); } catch (_) {}
@@ -371,7 +375,7 @@ async function runDownload({ pool, file, target, userAgent, ctl, onProgress, onT
                 } catch (_) {}
             } else if (!sentSlowLabel && Date.now() - startedAt > 8000) {
                 sentSlowLabel = true;
-                const label = file.kind === 'magnet'
+                const label = isTorrent(file)
                     ? 'Still fetching torrent metadata — peer availability controls this step…'
                     : 'The link is ready — waiting for the host to send the first bytes…';
                 try { onProgress({ phase: 'starting', percent: 0, label }); } catch (_) {}

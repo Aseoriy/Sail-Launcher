@@ -6,13 +6,19 @@ const path = require('path');
 const ARCHIVE_COMMANDS = Object.freeze({
     compress: [
         "$ErrorActionPreference = 'Stop'",
-        "Import-Module (Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Microsoft.PowerShell.Archive\\Microsoft.PowerShell.Archive.psd1') -Force",
+        // Forward slashes in the zip, so a save also unpacks on Linux.
+        "[AppContext]::SetSwitch('Switch.System.IO.Compression.ZipFile.UseBackslash', $false)",
+        'Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem',
         "$source = [Environment]::GetEnvironmentVariable('SAIL_ARCHIVE_SOURCE')",
         "$destination = [Environment]::GetEnvironmentVariable('SAIL_ARCHIVE_DESTINATION')",
         '$sourceItem = Get-Item -LiteralPath $source -Force',
-        '$entries = @($(if ($sourceItem.PSIsContainer) { Get-ChildItem -LiteralPath $source -Force } else { $sourceItem }))',
-        "if ($entries.Count -eq 0) { throw 'The approved source is empty.' }",
-        'Compress-Archive -LiteralPath $entries.FullName -DestinationPath $destination -Force'
+        "if ($sourceItem.PSIsContainer -and @(Get-ChildItem -LiteralPath $source -Force).Count -eq 0) { throw 'The approved source is empty.' }",
+        'if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Force }',
+        // Not Compress-Archive: it leaves hidden files in subfolders out and fails on one directly in the folder.
+        'try { if ($sourceItem.PSIsContainer) { [IO.Compression.ZipFile]::CreateFromDirectory($source, $destination) } '
+            + "else { $zip = [IO.Compression.ZipFile]::Open($destination, 'Create'); "
+            + 'try { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $source, $sourceItem.Name) } finally { $zip.Dispose() } } } '
+            + 'catch { if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Force }; throw }'
     ].join('; '),
     expand: [
         "$ErrorActionPreference = 'Stop'",

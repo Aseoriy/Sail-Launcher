@@ -50,4 +50,12 @@ function readSteamLibraryRows(steamPath, findBestExe) {
     return games;
 }
 
-module.exports = { readSteamLibraryRows, steamLibraryPaths };
+/** Whether Steam has this app in any of its library folders, not only the main one. */
+function steamLibraryHasApp(steamPath, appId) {
+    if (!steamPath || !/^[1-9]\d{0,9}$/.test(String(appId || ''))) return false;
+    let vdf = '';
+    try { vdf = fs.readFileSync(path.join(steamPath, 'steamapps', 'libraryfolders.vdf'), 'utf8'); } catch (_) { /* Only the main folder then. */ }
+    return steamLibraryPaths(steamPath, vdf).some(library => fs.existsSync(path.join(library, 'steamapps', `appmanifest_${appId}.acf`)));
+}
+
+module.exports = { readSteamLibraryRows, steamLibraryHasApp, steamLibraryPaths };

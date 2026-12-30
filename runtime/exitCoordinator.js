@@ -26,6 +26,7 @@ function createExitCoordinator({ request, cancel, complete, setTimer = setTimeou
             request(id);
             return id;
         },
+        isPending: id => !!pending && pending.id === id && !committed,
         fail(id, message) { return finish(id, message || 'Local changes were not saved. Sail stayed open; retry closing.'); },
         // The person opened Sail again while it was still saving to close: stay open. A late success for this
         // attempt is ignored like any stale one, so the save that was running just finishes without quitting.

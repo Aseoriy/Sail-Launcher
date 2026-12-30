@@ -638,6 +638,40 @@ function steamStoreMetadataForDownloadedGame(name, payload) {
     };
 }
 
+/**
+ * Finds a downloaded game in the Steam store. Steam finds nothing for "Riders Republic: Premium Edition",
+ * so the name without its edition is tried too. `exactOnly` never takes a merely similar game.
+ */
+async function findDownloadedGameOnSteam(name, search, { exactOnly = false } = {}) {
+    const title = cleanDownloadedGameName(name);
+    if (!title) return null;
+    let similar = null;
+    for (const wanted of new Set([title, withoutEditionName(title)])) {
+        const payload = await search(wanted.slice(0, 120));
+        const items = payload && Array.isArray(payload.items) ? payload.items : [];
+        const exact = items.filter(item => item && normalizedSteamTitle(item.name) === normalizedSteamTitle(wanted));
+        const found = normalizedSteamTitle(wanted) && steamStoreMetadataForDownloadedGame(wanted, { items: exact });
+        if (found) return found;
+        if (wanted === title) similar = steamStoreMetadataForDownloadedGame(wanted, payload);
+    }
+    return exactOnly ? null : similar;
+}
+
+/** A finished download that was added without its Steam game, for example because Steam did not answer. */
+function downloadedGameMissesSteam(game) {
+    return !!game && game.source === 'sail-download' && game.platform === 'custom' && !game.steamAppId
+        && isSteamCatalogDownloadSource(game.sourceIdentifier);
+}
+
+// A download keeps the small upright cover of its page as _cover.jpg. Stretched across the game page it is
+// blurry, and as a custom banner it would hide Steam's wide picture.
+function dropDownloadCoverBanner(game) {
+    if (!game || !game.steamAppId || !/[\\/]_cover\.[a-z0-9]+$/i.test(String(game.customBannerPath || ''))) return false;
+    delete game.customBannerPath;
+    delete game.customBanner;
+    return true;
+}
+
 function applySteamMetadataToDownloadedGame(game, metadata) {
     if (!game || typeof game !== 'object' || !metadata || typeof metadata !== 'object') return false;
     const steamAppId = String(metadata.steamAppId || '').trim();
@@ -647,11 +681,13 @@ function applySteamMetadataToDownloadedGame(game, metadata) {
     game.sourceIdentifier = steamAppId;
     game.steamImageUrl = String(metadata.steamImageUrl || `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${steamAppId}/header.jpg`);
     game.steamHeroUrl = String(metadata.steamHeroUrl || `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${steamAppId}/library_hero.jpg`);
+    dropDownloadCoverBanner(game);
     return true;
 }
 
 function repairDownloadedSteamGameMetadata(game) {
-    if (!game || game.source !== 'sail-download' || game.platform !== 'custom') return false;
+    if (!game || game.source !== 'sail-download') return false;
+    if (game.platform !== 'custom') return dropDownloadCoverBanner(game);
     return applySteamMetadataToDownloadedGame(game, game);
 }
 
@@ -703,6 +739,8 @@ module.exports = {
     anyTitleMatchesQuery,
     applySteamMetadataToDownloadedGame,
     cleanDownloadedGameName,
+    downloadedGameMissesSteam,
+    findDownloadedGameOnSteam,
     createDownloadSearchCache,
     describeDownloadTitle,
     downloadTitleDistance,

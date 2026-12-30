@@ -1,0 +1,75 @@
+/* The SteamGridDB cover window (coverBrowser.js), opened from Add / Edit Game. Buttons need !important because the
+   glass and outline modes restyle every button that way, and the id because every window's outline buttons do too. */
+body .modal-content.cover-browser { width: min(1120px, 94vw); height: 85vh; max-width: none; box-sizing: border-box; padding: 24px; gap: 14px; overflow: hidden; }
+.cover-browser > h2 { margin: 0; }
+.cover-browser .close-x { position: absolute; top: 16px; right: 16px; margin: 0; }
+.cover-browser [hidden] { display: none !important; }
+#coverBrowserBody { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.cover-browser button { transform: none !important; }
+.cover-browser button:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 72%, #fff) !important; outline-offset: 2px; }
+
+.cover-key { width: 100%; max-width: 480px; margin: auto; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
+.cover-key h3, .cover-key p, .cover-key ol { margin: 0; line-height: 1.5; }
+.cover-key ol { padding-left: 20px; }
+.cover-key > button { align-self: flex-start; display: inline-flex; align-items: center; gap: 8px; }
+.cover-key .input-row { margin: 0; }
+.cover-key .input-row button { flex: 0 0 auto; }
+.cover-problem { color: #fca5a5; }
+
+.cover-browse { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 14px; }
+.cover-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.cover-bar > input { flex: 1 1 220px; min-width: 0; margin: 0; box-sizing: border-box; }
+.cover-bar > select { flex: 0 0 auto; width: auto; margin: 0; }
+.cover-jokes { margin: 0; font-size: 13px; }
+.cover-shapes { display: flex; gap: 2px; padding: 3px; border: 1px solid var(--border-color); border-radius: 12px; }
+#coverBrowserBody .cover-shapes button { height: 32px; padding: 0 14px !important; border-color: transparent !important; border-radius: 9px !important; background: transparent !important; box-shadow: none !important; }
+/* The highlight lies inside the chosen button and slides over from the last one (mark() in coverBrowser.js). */
+#coverBrowserBody .cover-shapes button, #coverBrowserBody .cover-game { position: relative; z-index: 1; overflow: visible !important; isolation: isolate; }
+#coverBrowserBody .cover-shapes button[aria-pressed="true"], #coverBrowserBody .cover-game[aria-pressed="true"] { z-index: 0; }
+#coverBrowserBody .cover-mark { position: absolute; top: 0; left: 0; z-index: -1; width: 100%; height: 100%; box-sizing: border-box; border-radius: 9px; background: color-mix(in srgb, var(--accent) 28%, transparent); pointer-events: none; }
+
+.cover-columns { flex: 1; min-height: 0; display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 16px; }
+.cover-games, .cover-results { min-height: 0; overflow-y: auto; padding: 4px; }
+/* Covers that fade out while the others glide stay inside the list. */
+.cover-results { contain: paint; }
+.cover-games { display: flex; flex-direction: column; gap: 4px; }
+#coverBrowserBody .cover-game { flex: 0 0 auto; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; width: 100%; padding: 9px 11px !important; text-align: left; font-size: 13px; border-color: transparent !important; background: transparent !important; box-shadow: none !important; }
+#coverBrowserBody .cover-game span { min-width: 0; overflow-wrap: anywhere; }
+#coverBrowserBody .cover-game small { flex: 0 0 auto; opacity: 0.6; }
+#coverBrowserBody .cover-game:hover { background: rgba(128, 128, 128, 0.16) !important; }
+
+.cover-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; }
+.cover-grid[data-shape="tall"], .cover-grid[data-shape="square"] { grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); }
+#coverBrowserBody .cover-card { width: 100%; box-sizing: border-box; display: flex; flex-direction: column; gap: 7px; min-width: 0; padding: 6px !important; border-radius: 12px !important; background: transparent !important; border-color: transparent !important; box-shadow: none !important; color: inherit; }
+#coverBrowserBody .cover-card:hover { background: rgba(128, 128, 128, 0.16) !important; }
+#coverBrowserBody .cover-card[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 20%, transparent) !important; border-color: var(--accent) !important; }
+/* The cell moves, not the button: buttons here never do (see the rule above). */
+.cover-cell { min-width: 0; border-radius: 12px; transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
+.cover-cell:hover { transform: translateY(-3px); }
+.cover-skeleton { padding: 7px 7px 28px; pointer-events: none; }
+.cover-grid { transition: opacity 0.18s ease; }
+.cover-grid.is-changing { opacity: 0.45; }
+body.less-animations .cover-cell, body.reduce-motion .cover-cell, body.less-animations .cover-grid, body.reduce-motion .cover-grid, body.less-animations .cover-art img, body.reduce-motion .cover-art img { transition: none; }
+body.less-animations .cover-cell:hover, body.reduce-motion .cover-cell:hover { transform: none; }
+.cover-art { position: relative; display: block; width: 100%; aspect-ratio: 460 / 215; overflow: hidden; border-radius: 8px; }
+.cover-card .cover-art { background: rgba(128, 128, 128, 0.14); }
+.cover-grid[data-shape="tall"] .cover-art { aspect-ratio: 2 / 3; }
+.cover-grid[data-shape="square"] .cover-art { aspect-ratio: 1; }
+.cover-art img { display: block; width: 100%; height: 100%; object-fit: cover; transition: opacity 0.18s ease; }
+.cover-card[aria-busy="true"] img { opacity: 0.4; }
+.cover-check { position: absolute; top: 7px; right: 7px; display: none; padding: 4px; border-radius: 50%; background: rgba(10, 8, 16, 0.8); color: #fff; line-height: 0; }
+#coverBrowserBody .cover-card[aria-pressed="true"] .cover-check { display: block; }
+.cover-info { display: flex; justify-content: space-between; gap: 8px; width: 100%; font-size: 11px; font-weight: 400; opacity: 0.7; }
+.cover-info span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cover-info span:first-child { flex: 0 0 auto; }
+.cover-note { margin: 28px 0; text-align: center; opacity: 0.75; }
+.cover-more { display: block; margin: 18px auto 6px; }
+.cover-foot { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.cover-foot span { flex: 1; opacity: 0.6; }
+#coverBrowserBody .cover-foot button { padding: 6px 12px !important; font-size: 12px; }
+
+@media (max-width: 760px) {
+    .cover-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+    .cover-games { flex-direction: row; overflow: auto hidden; }
+    #coverBrowserBody .cover-game { width: auto; white-space: nowrap; }
+}

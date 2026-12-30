@@ -5,7 +5,7 @@
 // (debrid torrents). Each progress event reports one piece; this adds them up.
 // Pure functions; the renderer keeps one `job` object per download row.
 
-const STAGES = Object.freeze(['Download', 'Unpack', 'Set up', 'Ready']);
+const STAGES = Object.freeze(['Download', 'Unpack', 'Check files', 'Ready']);
 const SAMPLE_LIMIT = 60;
 
 function createJob() {
@@ -90,11 +90,33 @@ function formatEta(seconds) {
     return hours >= 48 ? `${Math.round(hours / 24)}d` : `${hours}h ${minutes % 60}m`;
 }
 
-// Which step of Download → Unpack → Set up → Ready a row is on (index into STAGES).
-function stageIndex(state, previous = 0) {
+// How far an install step is (unpacking, checking files), from the bytes main reports for it. The speed is
+// taken over the last while, because a setup writes in bursts.
+const PHASE_WINDOW_MS = 30000;
+function recordPhase(track, p, now = Date.now()) {
+    if (!track || track.phase !== p.phase) track = { phase: p.phase, total: 0, samples: [] };
+    const done = bytes(p.phaseBytes, null);
+    track.total = bytes(p.phaseTotal, null) || 0;
+    if (done) track.samples.push({ t: now, v: done });
+    while (track.samples.length > 2 && now - track.samples[0].t > PHASE_WINDOW_MS) track.samples.shift();
+    return track;
+}
+function phaseSummary(track) {
+    const samples = track && track.samples || [];
+    if (!samples.length) return null;
+    const first = samples[0];
+    const last = samples[samples.length - 1];
+    const speedBytes = last.t > first.t ? Math.max(0, (last.v - first.v) * 1000 / (last.t - first.t)) : 0;
+    const left = track.total - last.v;
+    return { doneBytes: last.v, totalBytes: track.total || null, speedBytes, exact: track.phase === 'check',
+        etaSeconds: left > 0 && speedBytes > 0 ? Math.ceil(left / speedBytes) : null };
+}
+
+// Which step of Download → Unpack → Check files → Ready a row is on (index into STAGES).
+function stageIndex(state, previous = 0, phase = '') {
     if (['queued', 'resolving', 'starting', 'downloading', 'paused', 'waiting-browser'].includes(state)) return 0;
-    if (state === 'processing') return 1;
-    if (state === 'installing' || state === 'installer_running') return 2;
+    if (state === 'installing' && phase === 'check') return 2;
+    if (['processing', 'installing', 'installer_running'].includes(state)) return 1;
     if (state === 'done') return 3;
     return previous; // errors and cancellations stay on the step they stopped at
 }
@@ -109,4 +131,4 @@ function sparklinePoints(job, width = 120, height = 24) {
     return samples.map((sample, index) => `${(offset + index * step).toFixed(1)},${(height - 1 - (sample.v / max) * (height - 2)).toFixed(1)}`).join(' ');
 }
 
-module.exports = { STAGES, averageSpeed, createJob, formatEta, jobSummary, recordProgress, sparklinePoints, stageIndex };
+module.exports = { STAGES, averageSpeed, createJob, formatEta, jobSummary, phaseSummary, recordPhase, recordProgress, sparklinePoints, stageIndex };

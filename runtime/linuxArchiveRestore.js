@@ -57,6 +57,7 @@ async function unchanged(target, entry) {
 }
 
 async function restoreChangedEntries(archivePath, destination, binaryPath, options = {}) {
+    fs.mkdirSync(destination, { recursive: true });
     const root = fs.realpathSync(destination);
     const entries = await listEntries(binaryPath, archivePath);
     const changed = [];
@@ -87,4 +88,10 @@ async function restoreChangedEntries(archivePath, destination, binaryPath, optio
     return { restored: changed.length, unchanged: entries.length - changed.length };
 }
 
-module.exports = { restoreChangedEntries };
+/** The files in an archive, as paths of this system. */
+async function archiveFileNames(archivePath, binaryPath, platform = process.platform) {
+    const entries = await listEntries(binaryPath, archivePath);
+    return entries.filter(entry => !entry.folder).map(entry => safeRelative(platform === 'win32' ? entry.path.split('\\').join('/') : entry.path)).filter(Boolean);
+}
+
+module.exports = { restoreChangedEntries, archiveFileNames };

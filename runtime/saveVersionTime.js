@@ -11,4 +11,10 @@ function localSaveVersionTime(stamp) {
     return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
 }
 
-module.exports = { localSaveVersionTime };
+// The same for the time a drive gives (2026-11-11T11:05:12.000Z): cut off after the minutes it would be read as local time.
+function localCloudTime(iso) {
+    const date = new Date(iso);
+    return Number.isFinite(date.getTime()) ? localSaveVersionTime(date.toISOString().slice(0, 19).replace(/:/g, '-')) : null;
+}
+
+module.exports = { localCloudTime, localSaveVersionTime };

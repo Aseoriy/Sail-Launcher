@@ -48,7 +48,11 @@ async function runOwnedWorker(filename, workerData, work, options = {}) {
             finish(reject, error);
             return;
         }
-        worker.once('message', message => {
+        worker.on('message', message => {
+            if (message && message.progress) {
+                if (!settled && typeof options.onProgress === 'function') options.onProgress(message.progress);
+                return;
+            }
             if (message && message.ok === true) finish(resolve, message.result);
             else finish(reject, workerError(message));
         });

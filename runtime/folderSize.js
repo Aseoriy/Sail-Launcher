@@ -34,14 +34,40 @@ async function measureFolder(root, { maxEntries = 250000, timeLimitMs = 8000, no
     return { bytes, files, partial };
 }
 
-// Which folder the game page measures: the folder Sail installed the game into, otherwise the folder of
-// its executable. Never a drive root or the home folder (an executable sitting there would mean
+// Epic, GOG and Steam leave a mark on the folder a game is installed in.
+function isStoreInstall(folder) {
+    if (/[\\/]steamapps[\\/]common[\\/][^\\/]+$/i.test(folder)) return true;
+    try { return fs.readdirSync(folder).some(name => /^(?:\.egstore|goggame-\d+\.info)$/i.test(name)); } catch (_) { return false; }
+}
+
+// The executable is often a few folders down (Rocket League: Binaries\Win64), which is a small part of the game.
+// Goes up only to a folder that is known to be the game's, so it never measures a folder full of games.
+function gameFolderOf(executablePath, homeDirectory) {
+    const own = path.dirname(path.resolve(executablePath));
+    const home = homeDirectory ? path.resolve(homeDirectory) : '';
+    let folder = own;
+    for (let up = 0; up < 7 && folder !== path.dirname(folder) && folder !== home; up += 1) {
+        if (isStoreInstall(folder)) return folder;
+        folder = path.dirname(folder);
+    }
+    // Unreal Engine games from anywhere: <game>/<project>/Binaries/Win64, next to <game>/Engine.
+    if (/^(?:win(?:64|32|gdk)|linux)$/i.test(path.basename(own)) && /^binaries$/i.test(path.basename(path.dirname(own)))) {
+        const project = path.dirname(path.dirname(own)), game = path.dirname(project);
+        for (const candidate of [game, project]) {
+            if (candidate !== home && candidate !== path.dirname(candidate) && fs.existsSync(path.join(candidate, 'Engine'))) return candidate;
+        }
+    }
+    return own;
+}
+
+// Which folder the game page measures: the folder Sail installed the game into, otherwise the game's folder
+// around its executable. Never a drive root or the home folder (an executable sitting there would mean
 // measuring everything).
 function sizeRootFor({ installRoot = '', executablePath = '', homeDirectory = '' } = {}) {
     let root = '';
     let kind = '';
     if (installRoot && path.isAbsolute(installRoot)) { root = installRoot; kind = 'install'; }
-    else if (executablePath && path.isAbsolute(executablePath)) { root = path.dirname(executablePath); kind = 'folder'; }
+    else if (executablePath && path.isAbsolute(executablePath)) { root = gameFolderOf(executablePath, homeDirectory); kind = 'folder'; }
     if (!root) return null;
     const resolved = path.resolve(root);
     if (resolved === path.parse(resolved).root) return null;
@@ -49,4 +75,4 @@ function sizeRootFor({ installRoot = '', executablePath = '', homeDirectory = ''
     return { root: resolved, kind };
 }
 
-module.exports = { measureFolder, sizeRootFor };
+module.exports = { gameFolderOf, measureFolder, sizeRootFor };

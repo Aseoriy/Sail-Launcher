@@ -3,7 +3,8 @@
 function showProtonSaves({ document, gameId, invoke, available }) {
     const panel = document.getElementById('protonSavesPanel'), status = document.getElementById('protonSavesStatus');
     const select = document.getElementById('protonSaveSelect'), check = document.getElementById('checkProtonSavesBtn');
-    const button = document.getElementById('importProtonSaveBtn');
+    const button = document.getElementById('importProtonSaveBtn'), summary = document.getElementById('protonSavesSummary');
+    if (summary) summary.textContent = 'Optional';
     // Only a Windows game has a separate save folder to import into; the panel stays hidden until that is known.
     const token = Symbol('proton-saves'); panel.saveToken = token; panel.hidden = true;
     let windowsGame = false;
@@ -21,6 +22,7 @@ function showProtonSaves({ document, gameId, invoke, available }) {
                 option.textContent = candidate.label + (candidate.busy ? ' — game active' : ''); option.disabled = candidate.busy; select.append(option);
             }
             select.hidden = !result.candidates.length;
+            if (summary) summary.textContent = result.candidates.length ? 'Steam save found' : 'Optional';
             if (result.candidates.some(item => !item.busy)) select.value = result.candidates.find(item => !item.busy).id;
             status.textContent = result.busy ? 'Close the game in Sail before importing a save.' : result.reason;
             button.disabled = result.busy || !result.candidates.some(item => !item.busy);

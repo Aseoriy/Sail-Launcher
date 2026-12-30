@@ -126,6 +126,12 @@ function loadAllTokens() {
     }
 }
 
+const { localCloudTime, localSaveVersionTime } = require('./runtime/saveVersionTime');
+// Names inside a Google Drive search are written between single quotes.
+const driveText = value => String(value).replace(/[\\']/g, '\\$&');
+// HTTP headers carry plain ASCII only.
+const headerJson = value => JSON.stringify(value).replace(/[\u007f-\uffff]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+
 function saveTokens(provider, tokens) {
     if (process.platform === 'linux' && !tokenStorage.isEncryptionAvailable()) throw new Error(KEYRING_HELP);
     const tokensPath = getTokensPath();
@@ -284,6 +290,9 @@ function clientConfigured(provider, customCreds) {
     return !!getCredentials(provider, customCreds).clientId;
 }
 
+const COVER_FOLDER = 'SailLauncherSaves/Covers';
+const MEDIAFIRE_COVER = 'sail-cover-';
+
 // --- PROVIDER IMPLEMENTATIONS ---
 
 // 1. GOOGLE DRIVE
@@ -350,16 +359,18 @@ const googleDrive = {
             throw err;
         }
     },
-    async getOrCreateFolderByPath(accessToken, folderPath) {
+    async getOrCreateFolderByPath(accessToken, folderPath, create = true) {
         const parts = folderPath.split('/').filter(Boolean);
         let parentId = 'root';
         for (const part of parts) {
-            const query = encodeURIComponent(`name = '${part}' and mimeType = 'application/vnd.google-apps.folder' and '${parentId}' in parents and trashed = false`);
+            const query = encodeURIComponent(`name = '${driveText(part)}' and mimeType = 'application/vnd.google-apps.folder' and '${parentId}' in parents and trashed = false`);
             const listRes = await request(`https://www.googleapis.com/drive/v3/files?q=${query}`, {
                 headers: { 'Authorization': `Bearer ${accessToken}` }
             });
             if (listRes.body.files && listRes.body.files.length > 0) {
                 parentId = listRes.body.files[0].id;
+            } else if (!create) {
+                return null;
             } else {
                 const createRes = await request('https://www.googleapis.com/drive/v3/files', {
                     method: 'POST',
@@ -386,22 +397,15 @@ const googleDrive = {
             const isJson = localZipPath.endsWith('.json');
             const zipName = isJson ? `${safeName}.json` : `${safeName}_save_${timestamp}.zip`;
             
+            // Taken away only once the new one is there: this can be the only copy.
+            const replaced = [];
             if (isJson) {
                 try {
-                    const query = encodeURIComponent(`name = '${zipName}' and '${parentId}' in parents and trashed = false`);
+                    const query = encodeURIComponent(`name = '${driveText(zipName)}' and '${parentId}' in parents and trashed = false`);
                     const listRes = await request(`https://www.googleapis.com/drive/v3/files?q=${query}`, {
                         headers: { 'Authorization': `Bearer ${accessToken}` }
                     });
-                    if (listRes.body.files && listRes.body.files.length > 0) {
-                        for (const file of listRes.body.files) {
-                            try {
-                                await request(`https://www.googleapis.com/drive/v3/files/${file.id}`, {
-                                    method: 'DELETE',
-                                    headers: { 'Authorization': `Bearer ${accessToken}` }
-                                });
-                            } catch(e) {}
-                        }
-                    }
+                    replaced.push(...(listRes.body.files || []));
                 } catch(e) {}
             }
 
@@ -428,11 +432,19 @@ const googleDrive = {
                     'Content-Length': multipartBody.length
                 }
             }, multipartBody);
+            for (const file of replaced) {
+                try {
+                    await request(`https://www.googleapis.com/drive/v3/files/${file.id}`, {
+                        method: 'DELETE',
+                        headers: { 'Authorization': `Bearer ${accessToken}` }
+                    });
+                } catch(e) {}
+            }
 
             if (maxVersions > 0 && !isJson) {
                 try {
                     const searchPattern = `${safeName}_save_`;
-                    const query = encodeURIComponent(`name contains '${searchPattern}' and '${parentId}' in parents and trashed = false`);
+                    const query = encodeURIComponent(`name contains '${driveText(searchPattern)}' and '${parentId}' in parents and trashed = false`);
                     const listRes = await request(`https://www.googleapis.com/drive/v3/files?q=${query}&orderBy=name`, {
                         headers: { 'Authorization': `Bearer ${accessToken}` }
                     });
@@ -452,14 +464,46 @@ const googleDrive = {
             return true;
         }, customCreds);
     },
+    // The full covers (accounts/fullCovers.js) are the only thing in their folder, so all of it is listed.
+    async listCovers(customCreds) {
+        return await this.executeWithRefresh(async (accessToken) => {
+            const parentId = await this.getOrCreateFolderByPath(accessToken, COVER_FOLDER, false);
+            const files = [];
+            if (!parentId) return files;
+            const query = encodeURIComponent(`'${parentId}' in parents and trashed = false`);
+            for (let page = ''; ;) {
+                const res = await request(`https://www.googleapis.com/drive/v3/files?q=${query}&pageSize=1000&fields=nextPageToken,files(id,name)${page && `&pageToken=${encodeURIComponent(page)}`}`, {
+                    headers: { 'Authorization': `Bearer ${accessToken}` }
+                });
+                files.push(...(res.body.files || []).map(file => ({ name: file.name, id: file.id })));
+                page = res.body.nextPageToken || '';
+                if (!page) return files;
+            }
+        }, customCreds);
+    },
+    async uploadCover(customCreds, name, bytes, contentType) {
+        return await this.executeWithRefresh(async (accessToken) => {
+            const parentId = await this.getOrCreateFolderByPath(accessToken, COVER_FOLDER);
+            const boundary = '----SailLauncherBoundary' + crypto.randomBytes(8).toString('hex');
+            const body = Buffer.concat([
+                Buffer.from(`\r\n--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [parentId] })}\r\n`),
+                Buffer.from(`--${boundary}\r\nContent-Type: ${contentType}\r\n\r\n`), bytes, Buffer.from(`\r\n--${boundary}--\r\n`)
+            ]);
+            await request('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': `multipart/related; boundary=${boundary}`, 'Content-Length': body.length }
+            }, body);
+        }, customCreds);
+    },
     async listFiles(customCreds, gameName, subFolder) {
         return await this.executeWithRefresh(async (accessToken) => {
             const folderPath = subFolder ? `SailLauncherSaves/${subFolder}` : 'SailLauncherSaves';
-            const parentId = await this.getOrCreateFolderByPath(accessToken, folderPath);
+            const parentId = await this.getOrCreateFolderByPath(accessToken, folderPath, false);
+            if (!parentId) return [];
             const safeName = gameName.replace(/[<>:"/\\|?*]+/g, '');
             const isJson = gameName === 'sail_library' || (subFolder && (subFolder === 'Themes' || subFolder === 'Config' || subFolder.startsWith('Themes') || subFolder.startsWith('Config')));
             const searchPattern = isJson ? safeName : `${safeName}_save_`;
-            const query = encodeURIComponent(`name contains '${searchPattern}' and '${parentId}' in parents and trashed = false`);
+            const query = encodeURIComponent(`name contains '${driveText(searchPattern)}' and '${parentId}' in parents and trashed = false`);
             const listRes = await request(`https://www.googleapis.com/drive/v3/files?q=${query}&orderBy=name+desc&fields=files(id,name,modifiedTime)`, {
                 headers: { 'Authorization': `Bearer ${accessToken}` }
             });
@@ -471,9 +515,9 @@ const googleDrive = {
                 const match = nameWithoutExt.match(/_(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})$/);
                 if (match) {
                     const dateStr = match[1];
-                    parsedDate = `${dateStr.slice(0, 4)}-${dateStr.slice(5, 7)}-${dateStr.slice(8, 10)} ${dateStr.slice(11, 13)}:${dateStr.slice(14, 16)}`;
+                    parsedDate = localSaveVersionTime(dateStr);
                 } else if (isJson && f.modifiedTime) {
-                    parsedDate = f.modifiedTime.replace('T', ' ').substring(0, 16);
+                    parsedDate = localCloudTime(f.modifiedTime);
                 }
                 return { filename: f.name, date: parsedDate || 'Unknown Date', id: f.id };
             });
@@ -616,6 +660,30 @@ const oneDrive = {
             return true;
         }, customCreds);
     },
+    async listCovers(customCreds) {
+        return await this.executeWithRefresh(async (accessToken) => {
+            const files = [];
+            try {
+                let next = `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(COVER_FOLDER)}:/children?$top=200&$select=id,name`;
+                while (next) {
+                    // The next page is an address in the answer; the sign-in is only ever sent to Microsoft.
+                    if (new URL(next).origin !== 'https://graph.microsoft.com') throw new Error('OneDrive answered with an unexpected address.');
+                    const res = await request(next, { headers: { 'Authorization': `Bearer ${accessToken}` } });
+                    files.push(...(res.body.value || []).map(item => ({ name: item.name, id: item.id })));
+                    next = res.body['@odata.nextLink'] || '';
+                }
+            } catch(e) {
+                if (!/\b404\b|itemNotFound/.test(e.message)) throw e;
+            }
+            return files;
+        }, customCreds);
+    },
+    async uploadCover(customCreds, name, bytes, contentType) {
+        return await this.executeWithRefresh(accessToken => request(`https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(`${COVER_FOLDER}/${name}`)}:/content`, {
+            method: 'PUT',
+            headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': contentType }
+        }, bytes), customCreds);
+    },
     async listFiles(customCreds, gameName, subFolder) {
         return await this.executeWithRefresh(async (accessToken) => {
             try {
@@ -636,15 +704,16 @@ const oneDrive = {
                         const match = nameWithoutExt.match(/_(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})$/);
                         if (match) {
                             const dateStr = match[1];
-                            parsedDate = `${dateStr.slice(0, 4)}-${dateStr.slice(5, 7)}-${dateStr.slice(8, 10)} ${dateStr.slice(11, 13)}:${dateStr.slice(14, 16)}`;
+                            parsedDate = localSaveVersionTime(dateStr);
                         } else if (isJson && item.lastModifiedDateTime) {
-                            parsedDate = item.lastModifiedDateTime.replace('T', ' ').substring(0, 16);
+                            parsedDate = localCloudTime(item.lastModifiedDateTime);
                         }
                         return { filename: item.name, date: parsedDate || 'Unknown Date', id: item.id };
                     });
             } catch(e) {
-                // If folder doesn't exist, OneDrive returns 404
-                return [];
+                // Only a missing folder means there is nothing. Any other error must not look like "nothing newer".
+                if (/\b404\b|itemNotFound/.test(e.message)) return [];
+                throw e;
             }
         }, customCreds);
     },
@@ -765,7 +834,7 @@ const dropbox = {
                 method: 'POST',
                 headers: {
                     'Authorization': `Bearer ${accessToken}`,
-                    'Dropbox-API-Arg': JSON.stringify(fileArg),
+                    'Dropbox-API-Arg': headerJson(fileArg),
                     'Content-Type': 'application/octet-stream',
                     'Content-Length': fileData.length
                 }
@@ -807,6 +876,37 @@ const dropbox = {
             return true;
         }, customCreds);
     },
+    async listCovers(customCreds) {
+        return await this.executeWithRefresh(async (accessToken) => {
+            const files = [];
+            const ask = (endpoint, body) => request(`https://api.dropboxapi.com/2/files/${endpoint}`, {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' }
+            }, body);
+            try {
+                let res = await ask('list_folder', { path: `/${COVER_FOLDER}` });
+                for (;;) {
+                    files.push(...(res.body.entries || []).map(file => ({ name: file.name, id: file.path_lower })));
+                    if (!res.body.has_more) break;
+                    res = await ask('list_folder/continue', { cursor: res.body.cursor });
+                }
+            } catch(e) {
+                if (!/not_found/.test(e.message)) throw e;
+            }
+            return files;
+        }, customCreds);
+    },
+    async uploadCover(customCreds, name, bytes) {
+        return await this.executeWithRefresh(accessToken => request('https://content.dropboxapi.com/2/files/upload', {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${accessToken}`,
+                'Dropbox-API-Arg': headerJson({ path: `/${COVER_FOLDER}/${name}`, mode: 'overwrite', autorename: false, mute: true }),
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': bytes.length
+            }
+        }, bytes), customCreds);
+    },
     async listFiles(customCreds, gameName, subFolder) {
         return await this.executeWithRefresh(async (accessToken) => {
             try {
@@ -832,15 +932,16 @@ const dropbox = {
                         const match = nameWithoutExt.match(/_(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})$/);
                         if (match) {
                             const dateStr = match[1];
-                            parsedDate = `${dateStr.slice(0, 4)}-${dateStr.slice(5, 7)}-${dateStr.slice(8, 10)} ${dateStr.slice(11, 13)}:${dateStr.slice(14, 16)}`;
+                            parsedDate = localSaveVersionTime(dateStr);
                         } else if (isJson && f.server_modified) {
-                            parsedDate = f.server_modified.replace('T', ' ').substring(0, 16);
+                            parsedDate = localCloudTime(f.server_modified);
                         }
                         return { filename: f.name, date: parsedDate || 'Unknown Date', id: f.path_lower };
                     })
                     .sort((a, b) => b.filename.localeCompare(a.filename)); // newest first
             } catch(e) {
-                return [];
+                if (/not_found/.test(e.message)) return [];
+                throw e;
             }
         }, customCreds);
     },
@@ -852,7 +953,7 @@ const dropbox = {
                     method: 'POST',
                     headers: {
                         'Authorization': `Bearer ${accessToken}`,
-                        'Dropbox-API-Arg': JSON.stringify({ path: pathLower })
+                        'Dropbox-API-Arg': headerJson({ path: pathLower })
                     }
                 }, (res) => {
                     if (res.statusCode === 200) {
@@ -883,6 +984,7 @@ function mediaFirePost(endpoint, fields) {
 }
 
 const mediaFire = {
+    ownKeys: true, // signs in with the keys saved at linking, so downloads take none
     async connect(email, password, appId, apiKey) {
         // Build SHA1 signature
         const sigString = email + password + appId + apiKey;
@@ -927,25 +1029,46 @@ const mediaFire = {
         }, fileData);
         return true;
     },
+    // Everything Sail puts on MediaFire is in the root folder, which is answered in parts.
+    async rootFiles(sessionToken) {
+        const files = [];
+        for (let chunk = 1; chunk <= 100; chunk++) {
+            const res = await mediaFirePost('folder/get_content.php', { session_token: sessionToken, content_type: 'files', chunk: String(chunk), chunk_size: '1000' });
+            const content = res.body.response && res.body.response.folder_content;
+            if (!content || !content.files) break;
+            files.push(...content.files);
+            if (content.more_chunks !== 'yes' || !content.files.length) break;
+        }
+        return files;
+    },
+    async listCovers() {
+        const tokens = loadAllTokens().mediafire;
+        if (!tokens || !tokens.session_token) throw new Error('Mediafire account not connected');
+        return (await this.rootFiles(tokens.session_token)).filter(file => String(file.filename).startsWith(MEDIAFIRE_COVER))
+            .map(file => ({ name: file.filename.slice(MEDIAFIRE_COVER.length), id: file.quickkey }));
+    },
+    async uploadCover(_customCreds, name, bytes) {
+        const tokens = loadAllTokens().mediafire;
+        if (!tokens || !tokens.session_token) throw new Error('Mediafire account not connected');
+        await request(`https://www.mediafire.com/api/1.4/upload/simple.php?session_token=${tokens.session_token}&response_format=json`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': MEDIAFIRE_COVER + name, 'X-Filesize': bytes.length }
+        }, bytes);
+    },
     async listFiles(gameName) {
         const tokens = loadAllTokens().mediafire;
         if (!tokens || !tokens.session_token) return [];
         const safeName = gameName.replace(/[<>:"/\\|?*]+/g, '');
         
         // List files in root directory
-        const res = await mediaFirePost('folder/get_content.php', { session_token: tokens.session_token, content_type: 'files' });
-        if (!res.body.response || !res.body.response.folder_content || !res.body.response.folder_content.files) {
-            return [];
-        }
-        
-        return res.body.response.folder_content.files
+        return (await this.rootFiles(tokens.session_token))
             .filter(f => f.filename.startsWith(`${safeName}_save_`) && f.filename.endsWith('.zip'))
             .map(f => {
                 const prefix = `${safeName}_save_`;
                 let dateStr = f.filename.replace(prefix, '').replace('.zip', '');
                 let parsedDate = null;
                 if (dateStr.length === 19) {
-                    parsedDate = `${dateStr.slice(0, 4)}-${dateStr.slice(5, 7)}-${dateStr.slice(8, 10)} ${dateStr.slice(11, 13)}:${dateStr.slice(14, 16)}`;
+                    parsedDate = localSaveVersionTime(dateStr);
                 }
                 return { filename: f.filename, date: parsedDate || dateStr, id: f.quickkey };
             })

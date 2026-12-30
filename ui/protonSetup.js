@@ -120,6 +120,6 @@ function showProtonSetup({ document, gameId, invoke, available, selectedRuntimeI
     };
     if (available) refresh().catch(error => { if (current()) status.textContent = error.message; });
     return { setSelected(id, preferDefault = false) { if (!current() || busy) return; selection = id || ''; useDefault = preferDefault; windowsGame = preferDefault;
-        if (available) refresh().catch(error => { if (current()) status.textContent = error.message; }); }, refresh };
+        return available ? refresh().catch(error => { if (current()) status.textContent = error.message; }) : undefined; }, refresh };
 }
 module.exports = { showProtonSetup };

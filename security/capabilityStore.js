@@ -39,13 +39,6 @@ const EXECUTION_COMPONENTS = new Set([
     'companion', 'elevation', 'priority', 'tracking'
 ]);
 
-class CapabilityError extends Error {
-    constructor(code, message) {
-        super(message);
-        this.name = 'CapabilityError';
-        this.code = code;
-    }
-}
 
 function fail(code, message) {
     throw new CapabilityError(code, message);
@@ -139,7 +132,7 @@ function identityMatches(expected, actual, options = {}) {
     if (!expected || !actual) return false;
     const identityKeys = options.comparePathOnly
         ? ['realPath', 'kind']
-        : ['realPath', 'kind', 'dev', 'ino', 'birthtimeMs'];
+        : ['realPath', 'kind', 'ino', 'birthtimeMs']; // Linux may give the same drive another `dev` number after a restart.
     for (const key of identityKeys) {
         if (String(expected[key]) !== String(actual[key])) return false;
     }
@@ -158,49 +151,7 @@ function approvedFilesystemKind(kind, selectedPath) {
     return 'directory';
 }
 
-function parseArgumentString(value) {
-    const source = String(value || '').trim();
-    if (!source) return [];
-    if (source.length > 8192 || /[\u0000\r\n]/.test(source)) {
-        fail('SAIL_CAPABILITY_INVALID', 'Approved arguments are outside their allowed bounds.');
-    }
-    const args = [];
-    let current = '';
-    let quoted = false;
-    let slashCount = 0;
-    for (let index = 0; index < source.length; index += 1) {
-        const character = source[index];
-        if (character === '\\') {
-            slashCount += 1;
-            continue;
-        }
-        if (character === '"') {
-            current += '\\'.repeat(Math.floor(slashCount / 2));
-            if (slashCount % 2 === 1) current += '"';
-            else quoted = !quoted;
-            slashCount = 0;
-            continue;
-        }
-        if (slashCount) {
-            current += '\\'.repeat(slashCount);
-            slashCount = 0;
-        }
-        if (/\s/.test(character) && !quoted) {
-            if (current) {
-                args.push(current);
-                current = '';
-                if (args.length > 128) fail('SAIL_CAPABILITY_INVALID', 'Too many launch arguments were approved.');
-            }
-            continue;
-        }
-        current += character;
-        if (current.length > 32767) fail('SAIL_CAPABILITY_INVALID', 'An approved launch argument is too long.');
-    }
-    if (slashCount) current += '\\'.repeat(slashCount);
-    if (quoted) fail('SAIL_CAPABILITY_INVALID', 'Approved launch arguments contain an unmatched quote.');
-    if (current) args.push(current);
-    return args;
-}
+const { CapabilityError, parseArgumentString } = require('./launchArguments');
 
 function normalizeArgv(value) {
     if (!Array.isArray(value) || value.length > 128) fail('SAIL_CAPABILITY_INVALID', 'argv must be a bounded array.');
@@ -897,6 +848,59 @@ class CapabilityStore {
         return revoked;
     }
 
+    /** Where this game's saves are now, or ''. */
+    saveFolderPath(scopeInput) {
+        this.initialize();
+        const scope = scopeValue(scopeInput);
+        return this.filesystem.records.filter(item => sameScope(item, scope) && item.state === 'active' && item.details.kind === 'save' && !item.details.entryId)
+            .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0]?.details.rootPath || '';
+    }
+
+    /** The last program of its own this game had before it was switched to Steam, or null. */
+    previousProgramSetup(scopeInput) {
+        this.initialize();
+        const scope = scopeValue(scopeInput);
+        const record = this.execution.records
+            .filter(item => sameScope(item, scope) && item.state === 'revoked' && ['replaced', 'consumed'].includes(item.revokedReason)
+                && !(item.reviewComponents || []).length && item.details?.executablePath)
+            .sort((left, right) => Date.parse(left.updatedAt) - Date.parse(right.updatedAt)).at(-1);
+        return record ? clone(record.details) : null;
+    }
+
+    /**
+     * A game that was removed and is added again under its own ID gets the launch setup and save folder it had, as
+     * long as they are still there. An updated program is fine; scripts must be exactly the approved ones.
+     * Null when it can't have them.
+     */
+    restoreRemovedSetup(scopeInput) {
+        this.initialize();
+        const scope = scopeValue(scopeInput);
+        const removed = (store, fits) => store.records
+            .filter(record => sameScope(record, scope) && record.state === 'revoked' && record.revokedReason === 'game-removed'
+                && !(record.reviewComponents || []).length && fits(record.details || {}))
+            .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0];
+        const same = (target, identity, kind, options) => {
+            if (!target) return true;
+            try { return identityMatches(identity, fileIdentity(target, kind), options); } catch (_) { return false; }
+        };
+        const samePlace = { comparePathOnly: true };
+        const save = removed(this.filesystem, details => details.kind === 'save' && !details.entryId);
+        if (save && same(save.details.rootPath, save.details.rootIdentity, 'directory', samePlace)) {
+            this.adoptTrustedLocalFilesystem(scope, 'save', save.details.rootPath, '', 'restored-setup');
+        }
+        const old = removed(this.execution, () => true)?.details;
+        if (!old?.executablePath || !same(old.executablePath, old.executableIdentity, 'file', old.runAsAdmin ? {} : samePlace)
+            || !same(old.workingDirectory, old.workingDirectoryIdentity, 'directory', samePlace)
+            || !same(old.preLaunchScript, old.preLaunchScriptIdentity, 'file') || !same(old.postLaunchScript, old.postLaunchScriptIdentity, 'file')
+            || !same(old.companionPath, old.companionIdentity, 'file') || !same(old.playDetectionPath, old.playDetectionIdentity, 'file')) return null;
+        return this.createApprovedExecution(scope, {
+            executablePath: old.executablePath, argv: old.argv || [], workingDirectory: old.workingDirectory,
+            preLaunchScript: old.preLaunchScript, postLaunchScript: old.postLaunchScript, companionPath: old.companionPath,
+            runAsAdmin: old.runAsAdmin, highPriority: old.highPriority, playDetectionPath: old.playDetectionPath,
+            ...(old.linuxRuntime ? { linuxRuntime: old.linuxRuntime } : {})
+        }, 'restored-setup');
+    }
+
     protonRuntimeReferences() {
         this.initialize();
         return this.execution.records.filter(record => record.state !== 'revoked' && require('../runtime/proton/wine').windowsBackend(record.details?.linuxRuntime?.backend))
@@ -1161,6 +1165,21 @@ class CapabilityStore {
         }
     }
 
+    // A game update puts a new file where the approved program was. That stays approved, and the checks before a launch
+    // compare with what is there now. Programs that run as administrator are approved file by file.
+    acceptReplacedProgram(record) {
+        const details = record.details || {};
+        if (record.state !== 'active' || !details.executablePath || details.runAsAdmin) return;
+        const executable = fileIdentity(details.executablePath, 'file');
+        const folder = details.workingDirectory ? fileIdentity(details.workingDirectory, 'directory') : null;
+        if (!identityMatches(details.executableIdentity, executable, { comparePathOnly: true })
+            || folder && !identityMatches(details.workingDirectoryIdentity, folder, { comparePathOnly: true })) return;
+        if (identityMatches(details.executableIdentity, executable) && (!folder || identityMatches(details.workingDirectoryIdentity, folder))) return;
+        details.executableIdentity = executable;
+        if (folder) details.workingDirectoryIdentity = folder;
+        this.persist('execution');
+    }
+
     validateCurrentIdentity(record) {
         const details = record.details || {};
         const compare = (targetPath, identity, kind, options = {}) => {
@@ -1176,6 +1195,7 @@ class CapabilityStore {
             compare(details.postLaunchScript, details.postLaunchScriptIdentity, 'file');
             compare(details.companionPath, details.companionIdentity, 'file');
             compare(details.playDetectionPath, details.playDetectionIdentity, 'file', replaceablePath);
+            this.acceptReplacedProgram(record);
         } else if (details.kind === 'transfer') {
             if (!record.operations.includes('transfer-write')) compare(details.targetPath, details.targetIdentity, 'file');
             else compare(path.dirname(details.targetPath), details.parentIdentity, 'directory');

@@ -14,6 +14,7 @@ const {
 } = require('../sync/portableArtifactV3');
 const { CapabilityStore, durableWriteJson } = require('../security/capabilityStore');
 const { legacyLocalArtifactStem } = require('../security/archiveDataBinding');
+const syncMemory = require('./librarySyncMemory');
 
 const PROFILE_SCHEMA_VERSION = 3;
 const DEVICE_OVERLAY_SCHEMA_VERSION = 1;
@@ -369,7 +370,12 @@ function decodeLocalBackupInput(input) {
     return parsed;
 }
 
-function validateLocalBackupAuthorities(value) {
+// A backup can come from another PC, also one with another system. What can't exist here is left out, not the whole backup.
+const pathOfAnotherSystem = value => typeof value === 'string' && value.length <= 32767 && !path.isAbsolute(value)
+    && (path.win32.isAbsolute(value) || path.posix.isAbsolute(value));
+
+function validateLocalBackupAuthorities(input, report = { skipped: 0 }) {
+    const value = isPlainObject(input) ? clone(input) : input;
     if (value === undefined || value === null) return null;
     if (!isPlainObject(value) || value.schemaVersion !== 1 || !isPlainObject(value.games)) {
         fail('SAIL_LOCAL_BACKUP_INVALID', 'The local backup authority section is invalid.');
@@ -391,6 +397,17 @@ function validateLocalBackupAuthorities(value) {
         for (const key of Object.keys(record)) {
             if (!['execution', 'filesystems'].includes(key)) fail('SAIL_LOCAL_BACKUP_INVALID', `Local backup authority ${gameId}.${key} is not supported.`);
         }
+        const paths = ['executablePath', 'workingDirectory', 'preLaunchScript', 'postLaunchScript', 'companionPath', 'playDetectionPath'];
+        if (isPlainObject(record.execution) && (paths.some(key => pathOfAnotherSystem(record.execution[key]))
+            || record.execution.linuxRuntime !== undefined && process.platform !== 'linux')) {
+            record.execution = null;
+            report.skipped += 1;
+        }
+        if (Array.isArray(record.filesystems)) {
+            const here = record.filesystems.filter(item => !isPlainObject(item) || !pathOfAnotherSystem(item.rootPath));
+            report.skipped += record.filesystems.length - here.length;
+            record.filesystems = here;
+        }
         if (record.execution !== null && record.execution !== undefined) {
             if (!isPlainObject(record.execution) || Object.keys(record.execution).some(key => !executionKeys.has(key))) {
                 fail('SAIL_LOCAL_BACKUP_INVALID', `Local backup execution authority for ${gameId} is invalid.`);
@@ -399,12 +416,12 @@ function validateLocalBackupAuthorities(value) {
             if (execution.linuxRuntime !== undefined) {
                 const runtime = execution.linuxRuntime;
                 if (!isPlainObject(runtime) || Object.keys(runtime).some(key => !['backend', 'runtimeId', 'dllOverrides'].includes(key))
-                    || runtime.backend !== 'proton-umu' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(runtime.runtimeId)) {
+                    || !require('../runtime/proton/wine').windowsBackend(runtime.backend) || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(runtime.runtimeId)) {
                     fail('SAIL_LOCAL_BACKUP_INVALID', 'Invalid device-local Proton runtime selection.');
                 }
                 if (runtime.dllOverrides !== undefined) require('../runtime/proton/environment').validateDllOverrides(runtime.dllOverrides);
             }
-            for (const key of ['executablePath', 'workingDirectory', 'preLaunchScript', 'postLaunchScript', 'companionPath', 'playDetectionPath']) {
+            for (const key of paths) {
                 if (execution[key] !== undefined && (typeof execution[key] !== 'string' || execution[key].length > 32767
                     || execution[key] && !path.isAbsolute(execution[key]))) {
                     fail('SAIL_LOCAL_BACKUP_INVALID', `Local backup execution field ${gameId}.${key} is invalid.`);
@@ -461,8 +478,11 @@ function mergePortableGames(localGames, remoteGames, options = {}) {
         const game = { ...clone(remoteGame) };
         const achievementData = mergeAchievementData(localGame.achievementData, remoteGame.achievementData, remoteGame.steamAppId || localGame.steamAppId);
         if (achievementData) game.achievementData = achievementData;
-        game.playtime = Math.max(Number(remoteGame.playtime) || 0, Number(localGame.playtime) || 0);
-        const idlePlaytime = Math.max(Number(remoteGame.idlePlaytime) || 0, Number(localGame.idlePlaytime) || 0);
+        // `play`: sessions only this PC knows. `remoteIsHere`: the two sides are given the other way round.
+        const [own, other] = options.remoteIsHere ? [remoteGame, localGame] : [localGame, remoteGame];
+        const sessions = options.play && options.play[String(remoteGame.id)];
+        game.playtime = syncMemory.mergedPlay(own, other, sessions, 'playtime');
+        const idlePlaytime = syncMemory.mergedPlay(own, other, sessions, 'idlePlaytime');
         if (idlePlaytime > 0) game.idlePlaytime = idlePlaytime;
         const latestPlayedAt = Math.max(Number(remoteGame.lastPlayed) || 0, Number(localGame.lastPlayed) || 0);
         game.lastPlayed = latestPlayedAt || remoteGame.lastPlayed || localGame.lastPlayed || null;
@@ -661,6 +681,84 @@ class ProfileStore {
     // adds what is new. Kept on this PC: older Sails refuse game fields they don't know in a synced library.
     steamPlayImportsPath(profileId, libraryId, root = this.root) {
         return path.join(root, 'profiles', profileId, 'device-local', `${libraryId}.steam-play-imports.json`);
+    }
+
+    syncMemoryPath(profileId, libraryId, root = this.root) {
+        return path.join(root, 'profiles', profileId, 'device-local', `${libraryId}.sync-memory.json`);
+    }
+
+    readSyncMemory(profileId, libraryId) {
+        const file = this.syncMemoryPath(profileId, libraryId);
+        try { return syncMemory.readMemory(this.readLibraryDocument(file)); } catch (_) { return syncMemory.emptyMemory(); }
+    }
+
+    /**
+     * Prepares two copies of a library for merging: games removed here stay out, games removed on another PC leave
+     * (their stats stay restorable), and a Steam game both PCs added by themselves becomes one. `channel` names the
+     * cloud copy being read; without it (a file the person picked) nothing counts as removed.
+     */
+    settleLibraries(profileId, libraryId, localGames, remoteGames, channel = '') {
+        const memory = this.readSyncMemory(profileId, libraryId);
+        const scope = gameId => ({ profileId, libraryId, gameId });
+        const latest = (type, gameId, fits) => this.capabilityStore.latest(type, scope(gameId), fits);
+        let local = localGames.map(game => clone(game));
+        const remote = channel ? syncMemory.withoutRemoved(memory, remoteGames) : remoteGames;
+        if (!channel) for (const game of remote) delete memory.removed[String(game.id)];
+        syncMemory.dropCountedPlay(memory, local, remote);
+        const counted = this.readSteamPlayImports(profileId, libraryId);
+        // Steam's own total already holds what was played on every PC.
+        for (const gameId of Object.keys(memory.play)) if (counted[gameId]) delete memory.play[gameId];
+
+        const gone = channel ? syncMemory.removedElsewhere(memory, channel, local, remoteGames,
+            gameId => !!latest('execution', gameId) || !!latest('filesystem', gameId)) : [];
+        if (gone.length) {
+            const retained = this.readRetainedGames(profileId, libraryId);
+            const overlay = this.readOverlay(profileId, libraryId);
+            for (const game of gone) {
+                retained.games[game.id] = { retainedAt: new Date().toISOString(), game: this.retainedPortableGame(game, profileId, libraryId) };
+                for (const part of ['games', 'warnings', 'storageAliases']) delete overlay[part][game.id];
+            }
+            this.writeRetainedGames(profileId, libraryId, retained);
+            this.atomicWrite(this.overlayPath(profileId, libraryId), overlay);
+            local = local.filter(game => !gone.includes(game));
+        }
+
+        const active = this.state.activeProfileId === profileId && this.state.activeLibraryId === libraryId;
+        for (const { from, to, steamAppId } of active ? syncMemory.sameStoreGames(local, remote) : []) {
+            // Its own program, folders or Windows environment belong to the ID it has here: then both stay.
+            const execution = latest('execution', from);
+            if (execution && (execution.details || {}).executablePath || execution && execution.state !== 'active'
+                || latest('filesystem', from) || this.capabilityStore.previousProgramSetup(scope(from)) || this.hasWindowsEnvironment(scope(from))) continue;
+            local.find(game => String(game.id) === from).id = to;
+            if (memory.play[from]) { memory.play[to] = memory.play[from]; delete memory.play[from]; }
+            if (counted[from]) { counted[to] = counted[from]; delete counted[from]; this.atomicWrite(this.steamPlayImportsPath(profileId, libraryId), { schemaVersion: 1, counted }); }
+            const overlay = this.readOverlay(profileId, libraryId);
+            for (const part of ['games', 'warnings', 'storageAliases']) {
+                if (overlay[part][from] !== undefined) { overlay[part][to] = overlay[part][from]; delete overlay[part][from]; }
+            }
+            this.atomicWrite(this.overlayPath(profileId, libraryId), overlay);
+            if (execution && steamAppId) this.capabilityStore.adoptTrustedLocalExecutionDetails(scope(to), { steamAppId }, 'local-import');
+            this.capabilityStore.revokeScope(scope(from), 'game-merged');
+        }
+        if (channel) memory.cloud[channel] = remoteGames.map(game => String(game.id));
+        this.atomicWrite(this.syncMemoryPath(profileId, libraryId), memory);
+        return { local, remote, play: memory.play, removedElsewhere: gone.map(game => String(game.name || '')) };
+    }
+
+    hasWindowsEnvironment(scope) {
+        const key = require('../runtime/proton/manager').scopeKey(scope);
+        return ['prefixes', 'wine-prefixes'].some(folder => fs.existsSync(path.join(this.userDataPath, 'runtime', 'proton', folder, key)));
+    }
+
+    /** After an upload the cloud holds exactly the games of this PC. */
+    noteUploaded(artifact, channel = 'account') {
+        this.ensureReady();
+        for (const library of artifact && Array.isArray(artifact.libraries) ? artifact.libraries : []) {
+            if (!this.state.profiles.some(profile => profile.id === library.profileId && profile.libraries.some(item => item.id === library.id))) continue;
+            const memory = this.readSyncMemory(library.profileId, library.id);
+            memory.cloud[channel] = library.games.map(game => String(game.id));
+            this.atomicWrite(this.syncMemoryPath(library.profileId, library.id), memory);
+        }
     }
 
     readSteamPlayImports(profileId, libraryId) {
@@ -1195,6 +1293,35 @@ class ProfileStore {
             && String(record.game.name || '').trim().toLocaleLowerCase('en-US') === name) || null;
     }
 
+    /** The removed game a person seems to be adding again by hand (same store ID, otherwise the same name), or null. */
+    findRemovedGame(identity = {}) {
+        this.ensureReady();
+        const inLibrary = new Set(this.loadActiveSnapshot().myGames.map(item => String(item && item.id || '')));
+        const records = Object.values(this.readRetainedGames(this.state.activeProfileId, this.state.activeLibraryId).games)
+            .filter(record => !inLibrary.has(record.game.id))
+            .sort((left, right) => Date.parse(right.retainedAt) - Date.parse(left.retainedAt));
+        const name = String(identity.name || '').trim().toLocaleLowerCase('en-US');
+        const match = ['steamAppId', 'epicId', 'gogId'].map(key => identity[key] && records.find(record => String(record.game[key] || '') === String(identity[key]))).find(Boolean)
+            || name && records.find(record => String(record.game.name || '').trim().toLocaleLowerCase('en-US') === name);
+        return match ? { gameId: match.game.id, name: match.game.name, playtime: Number(match.game.playtime) || 0, removedAt: match.retainedAt } : null;
+    }
+
+    /** Puts a removed game back under its own ID, with its stats, setup and save folder. */
+    restoreRemovedGame(gameId) {
+        this.ensureReady();
+        const { activeProfileId, activeLibraryId } = this.state;
+        const retained = this.readRetainedGames(activeProfileId, activeLibraryId);
+        const record = Object.hasOwn(retained.games, String(gameId)) ? retained.games[String(gameId)] : null;
+        const current = this.loadActiveSnapshot();
+        if (!record || current.myGames.some(game => String(game && game.id || '') === record.game.id)) fail('SAIL_PROFILE_GAME_NOT_FOUND', 'That removed game is no longer kept.');
+        current.myGames.push(clone(record.game));
+        this.captureActiveSnapshot(current);
+        delete retained.games[record.game.id];
+        this.writeRetainedGames(activeProfileId, activeLibraryId, retained);
+        const setup = this.capabilityStore.restoreRemovedSetup(this.authorityScope(record.game.id));
+        return { gameId: record.game.id, hasSetup: !!setup, state: this.getState(), snapshot: this.loadActiveSnapshot() };
+    }
+
     recoverMissingLegacyOverlay() {
         const profile = this.activeProfile();
         if (!profile) return;
@@ -1251,7 +1378,9 @@ class ProfileStore {
         const presetDocument = fsExtra.readJsonSync(this.presetPath(profile.id, this.state.activePresetId));
         const overlay = this.readOverlay(profile.id, this.state.activeLibraryId);
         const games = libraryDocument.library.games.map(game => {
-            const local = isPlainObject(overlay.games[game.id]) ? overlay.games[game.id] : {};
+            const local = { ...(isPlainObject(overlay.games[game.id]) ? overlay.games[game.id] : {}) };
+            // Up to 6.5 the small copy of a tall cover was kept on the device. The one that synced is the newer one.
+            if (game.customPortrait) delete local.customPortrait;
             const authority = this.capabilityStore.status({ profileId: profile.id, libraryId: this.state.activeLibraryId, gameId: game.id });
             const saveAuthority = authority.filesystems.find(capability => capability.label === 'save');
             const achievementSources = authority.filesystems
@@ -1302,10 +1431,17 @@ class ProfileStore {
             presetName: presetMeta.name,
             conflictMode: profile.conflictMode
         });
+        let gamesBefore = [];
+        try { gamesBefore = fsExtra.readJsonSync(this.libraryPath(profile.id, libraryMeta.id)).library.games; }
+        catch (error) { if (this.assertMutationAllowed || error.code !== 'ENOENT') throw error; } // a missing library is written again
         this.assertMutationAllowed?.({ type: 'capture', scope: this.activeScope(),
-            currentGameIds: fsExtra.readJsonSync(this.libraryPath(profile.id, libraryMeta.id)).library.games.map(game => String(game.id)),
+            currentGameIds: gamesBefore.map(game => String(game.id)),
             gameIds: projected.artifact.libraries[0].games.map(game => String(game.id)) });
-        if (this.atomicWrite(this.libraryPath(profile.id, libraryMeta.id), { schemaVersion: PROFILE_SCHEMA_VERSION, library: projected.artifact.libraries[0] })) this.portableCheckDue = true;
+        if (this.atomicWrite(this.libraryPath(profile.id, libraryMeta.id), { schemaVersion: PROFILE_SCHEMA_VERSION, library: projected.artifact.libraries[0] })) {
+            this.portableCheckDue = true;
+            const memory = this.readSyncMemory(profile.id, libraryMeta.id);
+            if (syncMemory.noteCapture(memory, gamesBefore, projected.artifact.libraries[0].games)) this.atomicWrite(this.syncMemoryPath(profile.id, libraryMeta.id), memory);
+        }
         if (this.atomicWrite(this.presetPath(profile.id, presetMeta.id), { schemaVersion: PROFILE_SCHEMA_VERSION, preset: projected.artifact.presets[0] })) this.portableCheckDue = true;
         const existingOverlay = this.readOverlay(profile.id, libraryMeta.id);
         const projectedOverlay = extractDeviceOverlay(snapshot, projected.artifact);
@@ -1402,8 +1538,8 @@ class ProfileStore {
     }
 
     restoreLocalBackupAuthorities(authoritiesInput, gameIds, source = 'local-backup-import') {
-        const authorities = validateLocalBackupAuthorities(authoritiesInput);
         const summary = { executionRestored: 0, filesystemRestored: 0, skipped: 0 };
+        const authorities = validateLocalBackupAuthorities(authoritiesInput, summary);
         if (!authorities) return summary;
         for (const [gameId, record] of Object.entries(authorities.games)) {
             if (gameId !== 'launcher-device' && !gameIds.has(gameId)) {
@@ -1464,7 +1600,8 @@ class ProfileStore {
                 fail('SAIL_LOCAL_BACKUP_INVALID', 'The local backup timestamp is invalid.');
             }
             snapshot = localBackupSnapshot(parsed.snapshot);
-            authorities = validateLocalBackupAuthorities(parsed.authorities);
+            validateLocalBackupAuthorities(parsed.authorities);
+            authorities = parsed.authorities || null; // checked again, and counted, when it is restored
             importKind = 'local-backup';
         } else {
             snapshot = localBackupSnapshot(parsed);
@@ -1531,6 +1668,7 @@ class ProfileStore {
         if (portableMetadataOnlyEnabled(activeSnapshot.globalSettings)) metadataOnlyProfiles.add(this.state.activeProfileId);
         if (metadataOnlyProfiles.size) remote = applyPortableMetadataOnly(remote, metadataOnlyProfiles);
         const conflicts = [];
+        const removedElsewhere = [];
         for (const remoteProfile of remote.profiles) {
             let profile = this.state.profiles.find(item => item.id === remoteProfile.id);
             if (!profile) {
@@ -1573,21 +1711,23 @@ class ProfileStore {
                     this.atomicWrite(this.overlayPath(profile.id, library.id), overlay);
                 } else if (applyRemote || adopted.has(profile.id)) {
                     const existingDocument = fsExtra.readJsonSync(this.libraryPath(profile.id, library.id));
+                    const settled = this.settleLibraries(profile.id, library.id, existingDocument.library.games, remoteLibrary.games, 'account');
+                    removedElsewhere.push(...settled.removedElsewhere);
                     // Matched by name with newer data here: this PC's side wins, and games only the cloud has are added.
                     const mergedLibrary = applyRemote ? {
                         ...clone(remoteLibrary),
-                        games: mergePortableGames(existingDocument.library.games, remoteLibrary.games, {
-                            preserveLocalConfigSyncEntries: metadataOnly
+                        games: mergePortableGames(settled.local, settled.remote, {
+                            preserveLocalConfigSyncEntries: metadataOnly, play: settled.play
                         })
-                    } : { ...existingDocument.library, games: mergePortableGames(remoteLibrary.games, existingDocument.library.games) };
+                    } : { ...existingDocument.library, games: mergePortableGames(settled.remote, settled.local, { play: settled.play, remoteIsHere: true }) };
                     this.atomicWrite(this.libraryPath(profile.id, library.id), { schemaVersion: PROFILE_SCHEMA_VERSION, library: mergedLibrary });
                     if (applyRemote) {
                         library.name = remoteLibrary.name;
                         library.updatedAt = remoteLibrary.updatedAt || remote.exportedAt;
                     }
                     const overlay = this.readOverlay(profile.id, library.id);
-                    for (const game of remoteLibrary.games) {
-                        if (!existingDocument.library.games.some(localGame => localGame.id === game.id)) {
+                    for (const game of settled.remote) {
+                        if (!settled.local.some(localGame => localGame.id === game.id)) {
                             overlay.warnings[game.id] = { kind: 'remote-metadata', localSetupRequired: true };
                         }
                     }
@@ -1613,10 +1753,80 @@ class ProfileStore {
         }
         this.saveState();
         this.verifyPortableStore();
-        return { state: this.getState(), snapshot: this.loadActiveSnapshot(), diagnostics: admitted.diagnostics, conflicts };
+        return { state: this.getState(), snapshot: this.loadActiveSnapshot(), diagnostics: admitted.diagnostics, conflicts, removedElsewhere };
     }
 
-    importActivePortable(input) {
+    /**
+     * `fromCloud`: a newer copy of this library from the person's own cloud, not a file they picked.
+     * `exact`: an earlier version they chose. Games it does not have are removed as by hand, with their data kept.
+     */
+    // What this PC had before a cloud copy replaced it, so that can be undone. Newest first; the last five are kept.
+    cloudImportBackupFolder() {
+        return path.join(this.root, 'import-backups', 'before-cloud', `${this.state.activeProfileId}_${this.state.activeLibraryId}`);
+    }
+
+    cloudImportBackups() {
+        this.ensureReady();
+        let names = [];
+        try { names = fs.readdirSync(this.cloudImportBackupFolder()); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+        return names.map(name => /^(\d{13})\.json$/.exec(name)).filter(Boolean)
+            .map(match => ({ id: match[1], createdAt: Number(match[1]) })).sort((a, b) => b.createdAt - a.createdAt);
+    }
+
+    /** The same list with what is in each copy, for choosing one. */
+    describeCloudImportBackups() {
+        return this.cloudImportBackups().map(backup => {
+            const file = path.join(this.cloudImportBackupFolder(), `${backup.id}.json`);
+            try {
+                const games = fsExtra.readJsonSync(file).snapshot.myGames;
+                return { ...backup, size: fs.statSync(file).size, games: games.length, playtime: games.reduce((total, game) => total + (Number(game.playtime) || 0), 0) };
+            } catch (_) { return null; }
+        }).filter(Boolean);
+    }
+
+    keepCopyBeforeCloudImport() {
+        const folder = this.cloudImportBackupFolder();
+        const newest = this.cloudImportBackups()[0];
+        const id = String(Math.max(Date.now(), newest ? newest.createdAt + 1 : 0));
+        this.atomicWrite(path.join(folder, `${id}.json`), this.exportActiveLocalBackup());
+        for (const old of this.cloudImportBackups().slice(5)) fs.rmSync(path.join(folder, `${old.id}.json`), { force: true });
+    }
+
+    restoreCloudImportBackup(id) {
+        const backup = this.cloudImportBackups().find(item => item.id === String(id));
+        if (!backup) fail('SAIL_LOCAL_BACKUP_INVALID', 'That earlier copy is no longer on this PC.');
+        const bytes = fs.readFileSync(path.join(this.cloudImportBackupFolder(), `${backup.id}.json`));
+        this.assertMutationAllowed?.({ type: 'replace-library', scope: this.activeScope() });
+        this.keepCopyBeforeCloudImport();
+        const restored = this.importActiveLocalBackup(bytes);
+        return { state: restored.state, snapshot: restored.snapshot };
+    }
+
+    /** How a cloud copy differs from the open library, for the question which of the two to use. */
+    comparePortable(input) {
+        this.ensureReady();
+        const { artifact } = admitPortableArtifact(input, { kindHint: 'launcher-snapshot' });
+        if (artifact.kind !== 'launcher-snapshot') fail('SAIL_PORTABLE_KIND_MISMATCH', 'A launcher snapshot artifact is required.');
+        const here = this.exportActivePortable();
+        // Dates, the names the cloud goes by and what Sail looks up by itself are no difference to a person.
+        const ownFields = new Set(['createdAt', 'updatedAt', 'achievementData', 'achievementSources', 'steamImageUrl', 'steamHeroUrl', 'playtimeSessionIds']);
+        const sorted = value => Array.isArray(value) ? value.map(sorted) : value && typeof value === 'object'
+            ? Object.fromEntries(Object.keys(value).filter(key => !ownFields.has(key)).sort().map(key => [key, sorted(value[key])])) : value;
+        // A setting the copy does not have is no difference either: loading it would leave that one alone.
+        const there = artifact.presets[0].settings || {}, open = this.activeProfile(), library = open.libraries.find(item => item.id === this.state.activeLibraryId);
+        here.presets[0].settings = Object.fromEntries(Object.entries(here.presets[0].settings || {}).filter(([key]) => Object.hasOwn(there, key)));
+        const other = (item, mine) => item.id !== mine.id && String(item.name).trim().toLowerCase() !== String(mine.name).trim().toLowerCase();
+        const content = copy => JSON.stringify(sorted([copy.libraries[0], copy.presets[0]].map(({ id, profileId, name, ...rest }) => rest)));
+        const games = copy => copy.libraries[0].games;
+        const summary = (copy, size) => ({ size, games: games(copy).length, playtime: games(copy).reduce((total, game) => total + (Number(game.playtime) || 0), 0) });
+        const missing = (from, other) => { const ids = new Set(games(other).map(game => String(game.id)));
+            return games(from).filter(game => !ids.has(String(game.id))).map(game => String(game.name || '')); };
+        return { same: content(here) === content(artifact), otherLibrary: other(artifact.libraries[0], library), otherProfile: other(artifact.profiles[0], open),
+            name: `${artifact.profiles[0].name} - ${artifact.libraries[0].name}`, savedHere: Date.parse(this.activeProfile().updatedAt) || 0,
+            here: summary(here, Buffer.byteLength(`${serializePortableArtifact(here)}\n`)), there: summary(artifact, Buffer.byteLength(input)), onlyHere: missing(here, artifact), onlyThere: missing(artifact, here) };
+    }
+
+    importActivePortable(input, { fromCloud = false, exact = false, otherLibrary = false } = {}) {
         this.ensureReady();
         this.assertMutationAllowed?.({ type: 'replace-library', scope: this.activeScope() });
         const admitted = admitPortableArtifact(input, { kindHint: 'launcher-snapshot' });
@@ -1631,31 +1841,47 @@ class ProfileStore {
             : admitted.artifact;
         const sourceLibrary = importedArtifact.libraries[0];
         const sourcePreset = importedArtifact.presets[0];
+        const open = profile.libraries.find(item => item.id === this.state.activeLibraryId);
+        if ((fromCloud || exact) && !otherLibrary && sourceLibrary.id !== open.id && sourceLibrary.name.trim().toLowerCase() !== open.name.trim().toLowerCase()) fail('SAIL_PORTABLE_OTHER_LIBRARY', `This version belongs to the library "${sourceLibrary.name}". Open that library first.`);
+        if (fromCloud) this.keepCopyBeforeCloudImport();
+        if (exact) {
+            this.keepCopyBeforeCloudImport();
+            const wanted = new Set(sourceLibrary.games.map(game => String(game.id)));
+            const others = currentSnapshot.myGames.map(game => String(game.id)).filter(id => !wanted.has(id));
+            for (const gameId of others) this.assertMutationAllowed?.({ type: 'remove-game', scope: this.authorityScope(gameId) });
+            for (const gameId of others) this.removeGameFromActiveLibrary(gameId, { keepSailData: true });
+        }
         const currentLibrary = fsExtra.readJsonSync(this.libraryPath(profile.id, this.state.activeLibraryId)).library;
         const targetLibraryMeta = profile.libraries.find(item => item.id === this.state.activeLibraryId);
         const targetPresetMeta = profile.presets.find(item => item.id === this.state.activePresetId);
+        const settled = this.settleLibraries(profile.id, targetLibraryMeta.id, currentLibrary.games, sourceLibrary.games, fromCloud ? 'portable' : '');
+        if (exact) {
+            const memory = this.readSyncMemory(profile.id, targetLibraryMeta.id);
+            memory.cloud.portable = sourceLibrary.games.map(game => String(game.id));
+            this.atomicWrite(this.syncMemoryPath(profile.id, targetLibraryMeta.id), memory);
+        }
         const library = {
             ...clone(sourceLibrary),
             id: targetLibraryMeta.id,
             profileId: profile.id,
             name: targetLibraryMeta.name,
-            games: mergePortableGames(currentLibrary.games, sourceLibrary.games, {
-                preserveLocalConfigSyncEntries: metadataOnly
+            games: mergePortableGames(settled.local, settled.remote, {
+                preserveLocalConfigSyncEntries: metadataOnly, play: settled.play
             })
         };
         const preset = { ...clone(sourcePreset), id: targetPresetMeta.id, profileId: profile.id, name: targetPresetMeta.name };
         this.atomicWrite(this.libraryPath(profile.id, targetLibraryMeta.id), { schemaVersion: PROFILE_SCHEMA_VERSION, library });
         this.atomicWrite(this.presetPath(profile.id, targetPresetMeta.id), { schemaVersion: PROFILE_SCHEMA_VERSION, preset });
         const overlay = this.readOverlay(profile.id, targetLibraryMeta.id);
-        for (const game of sourceLibrary.games) {
-            if (!currentLibrary.games.some(localGame => localGame.id === game.id)) overlay.warnings[game.id] = { kind: 'imported-metadata', localSetupRequired: true };
+        for (const game of settled.remote) {
+            if (!settled.local.some(localGame => localGame.id === game.id)) overlay.warnings[game.id] = { kind: 'imported-metadata', localSetupRequired: true };
         }
         for (const gameId of admitted.diagnostics.authorityWarningGameIds) overlay.warnings[gameId] = { kind: 'imported-authority-discarded', localSetupRequired: true };
         this.atomicWrite(this.overlayPath(profile.id, targetLibraryMeta.id), overlay);
         profile.updatedAt = new Date().toISOString();
         this.saveState();
         this.verifyPortableStore();
-        return { state: this.getState(), snapshot: this.loadActiveSnapshot(), diagnostics: admitted.diagnostics };
+        return { state: this.getState(), snapshot: this.loadActiveSnapshot(), diagnostics: admitted.diagnostics, removedElsewhere: settled.removedElsewhere };
     }
 
     ensureProfileDocuments(profile) {
@@ -1912,6 +2138,7 @@ class ProfileStore {
     localExecutionSetup(gameId) {
         const scope = this.authorityScope(gameId);
         const record = this.capabilityStore.latest('execution', scope);
+        try { if (record) this.capabilityStore.acceptReplacedProgram(record); } catch (_) { /* a missing program is reported where it is used */ }
         // Presentation/reconfiguration only; this is never execution authority.
         return record ? { details: clone(record.details || {}), proposals: clone(record.proposals || {}) } : { details: {}, proposals: {} };
     }
@@ -1927,8 +2154,13 @@ class ProfileStore {
         }
         try {
             const capability = this.capabilityStore.adoptDownloadedInstallFromHistory(this.authorityScope(gameId));
+            const scope = this.authorityScope(gameId), latest = (type, fits) => this.capabilityStore.latest(type, scope, fits)?.details || {};
+            const folder = String(latest('filesystem', item => item.state === 'active' && item.details.kind === 'game-install').rootPath || '');
+            const program = String(latest('execution').executablePath || '');
+            const own = !program || !path.relative(folder, program).startsWith('..') && !path.isAbsolute(path.relative(folder, program));
+            // otherProgram: Play starts another copy of the game, which an uninstall leaves alone.
             return capability
-                ? { available: true, reason: '', capability }
+                ? { available: true, reason: '', capability, folder, otherProgram: own ? '' : program }
                 : { available: false, reason: 'install-ownership-unavailable', capability: null };
         } catch (_) {
             return { available: false, reason: 'install-folder-changed', capability: null };
@@ -1948,12 +2180,20 @@ class ProfileStore {
                 retainedAt: new Date().toISOString(),
                 game: this.retainedPortableGame(this.activeGameMetadata(scope.gameId), scope.profileId, scope.libraryId)
             };
+        } else if (options.keepIdentity === true) {
+            // Its stats are gone, but a reinstall finds the Windows environment and saves that were kept, through the same ID.
+            const { id, name, platform, steamAppId, epicId, gogId, source, sourceIdentifier, sourceTitle } = this.activeGameMetadata(scope.gameId);
+            retained.games[scope.gameId] = { retainedAt: new Date().toISOString(),
+                game: this.retainedPortableGame({ id, name, platform, steamAppId, epicId, gogId, source, sourceIdentifier, sourceTitle }, scope.profileId, scope.libraryId) };
         } else {
             delete retained.games[scope.gameId];
         }
         this.writeRetainedGames(scope.profileId, scope.libraryId, retained);
         current.myGames.splice(index, 1);
         this.captureActiveSnapshot(current);
+        const memory = this.readSyncMemory(scope.profileId, scope.libraryId);
+        syncMemory.noteRemoved(memory, scope.gameId, Date.now());
+        this.atomicWrite(this.syncMemoryPath(scope.profileId, scope.libraryId), memory);
         const overlay = this.readOverlay(scope.profileId, scope.libraryId);
         delete overlay.games[scope.gameId];
         delete overlay.warnings[scope.gameId];
@@ -1972,6 +2212,10 @@ class ProfileStore {
     createExecutionCapability(gameId, details) {
         return this.capabilityStore.createApprovedExecution(this.authorityScope(gameId), details, 'local-selection');
     }
+
+    previousProgramSetup(gameId) { return this.capabilityStore.previousProgramSetup(this.authorityScope(gameId)); }
+
+    saveFolderPath(gameId) { return this.capabilityStore.saveFolderPath(this.authorityScope(gameId)); }
 
     createFilesystemCapability(gameId, kind, rootPath, entryId = '') {
         return this.capabilityStore.createApprovedFilesystem(this.authorityScope(gameId), kind, rootPath, entryId, 'local-selection');
@@ -2177,6 +2421,13 @@ class ProfileStore {
             if (changed) updated++;
         }
         if (updated) this.captureActiveSnapshot(current);
+        if (countedChanged) {
+            // Steam's total holds these sessions already, from whichever PC.
+            const memory = this.readSyncMemory(profileId, libraryId);
+            const known = Object.keys(memory.play).filter(gameId => counted[gameId]);
+            for (const gameId of known) delete memory.play[gameId];
+            if (known.length) this.atomicWrite(this.syncMemoryPath(profileId, libraryId), memory);
+        }
         if (countedChanged) this.atomicWrite(this.steamPlayImportsPath(profileId, libraryId), { schemaVersion: 1, counted });
         return { updated, playtimeAdded, state: this.getState(), snapshot: this.loadActiveSnapshot() };
     }
@@ -2235,7 +2486,7 @@ class ProfileStore {
             }
             current.myGames.push(game);
             created.push({
-                gameId,
+                gameId, kept: !!kept,
                 executablePath: !metadataOnly && typeof row.executablePath === 'string' && path.isAbsolute(row.executablePath) && fs.existsSync(row.executablePath) && fs.statSync(row.executablePath).isFile()
                     ? path.normalize(row.executablePath)
                     : '',
@@ -2248,7 +2499,8 @@ class ProfileStore {
         if (retainedUsed) this.writeRetainedGames(this.state.activeProfileId, this.state.activeLibraryId, retained);
         const execution = [];
         for (const item of created) {
-            const adopted = this.capabilityStore.adoptTrustedLocalExecution(this.authorityScope(item.gameId), {
+            const adopted = item.kept && this.capabilityStore.restoreRemovedSetup(this.authorityScope(item.gameId))
+                || this.capabilityStore.adoptTrustedLocalExecution(this.authorityScope(item.gameId), {
                 exePath: item.executablePath,
                 steamAppId: item.executablePath ? '' : item.steamAppId
             }, source);
@@ -2256,6 +2508,7 @@ class ProfileStore {
         }
         return {
             importedCount: created.length,
+            importedGameIds: created.map(item => item.gameId),
             execution,
             state: this.getState(),
             snapshot: this.loadActiveSnapshot()
@@ -2265,16 +2518,33 @@ class ProfileStore {
     // A library game with this exact name that has no install folder or launch setup on this PC
     // (typically the same game synced from another PC). Finishing a download's setup attaches the
     // download to it instead of adding a second copy. More than one such game: none is picked.
-    uninstalledGameNamed(name) {
+    uninstalledGameNamed(name, steamAppId = '') {
         this.ensureReady();
-        const wanted = String(name || '').trim().toLowerCase();
-        if (!wanted) return null;
-        const matches = this.loadActiveSnapshot().myGames.filter(game => String(game && game.name || '').trim().toLowerCase() === wanted).filter(game => {
+        const matches = this.gamesOfDownload(name, steamAppId).filter(game => {
             const scope = this.authorityScope(game.id);
             return !this.capabilityStore.latest('filesystem', scope, item => item.details && item.details.kind === 'game-install')
                 && !this.capabilityStore.latest('execution', scope);
         });
         return matches.length === 1 ? String(matches[0].id) : null;
+    }
+
+    // Library games a download is for: the same Steam game, otherwise the same name. Repacks add a version to it.
+    gamesOfDownload(name, steamAppId = '') {
+        const { cleanDownloadedGameName } = require('../ui/downloadSourceLogic');
+        const plainName = value => String(value || '').trim().toLowerCase();
+        const wanted = new Set([plainName(name), plainName(cleanDownloadedGameName(name))].filter(Boolean));
+        const games = this.loadActiveSnapshot().myGames;
+        const same = /^[1-9]\d{0,9}$/.test(String(steamAppId || '')) ? games.filter(game => String(game.steamAppId || '') === String(steamAppId)) : [];
+        return same.length ? same : games.filter(game => wanted.has(plainName(game.name)) || game.source === 'sail-download' && wanted.has(plainName(cleanDownloadedGameName(game.name))));
+    }
+
+    /** The game Sail already installed that this download is another copy of, or null when there is none or more than one. */
+    installedDownloadNamed(name, steamAppId = '') {
+        this.ensureReady();
+        const matches = this.gamesOfDownload(name, steamAppId).filter(game => game.source === 'sail-download').map(game => ({ game,
+            install: this.capabilityStore.latest('filesystem', this.authorityScope(game.id), item => item.state === 'active' && item.details && item.details.kind === 'game-install') }))
+            .filter(item => item.install);
+        return matches.length === 1 ? { gameId: String(matches[0].game.id), name: String(matches[0].game.name), folder: matches[0].install.details.rootPath } : null;
     }
 
     // Links a downloaded game folder on this PC to a game that is already in the library.
@@ -2329,7 +2599,8 @@ class ProfileStore {
         const coverPath = typeof input.coverPath === 'string' && path.isAbsolute(input.coverPath) && fs.existsSync(input.coverPath)
             ? path.normalize(input.coverPath)
             : '';
-        if (coverPath) game.customBannerPath = coverPath;
+        // Steam's wide picture is better than the small upright cover of the download page.
+        if (coverPath && !effectiveSteamAppId) game.customBannerPath = coverPath;
         current.myGames.push(game);
         this.captureActiveSnapshot(current);
         if (retainedGame) {
@@ -2429,12 +2700,13 @@ class ProfileStore {
         return this.capabilityStore.createDirectoryCapability(this.launcherDeviceScope(), targetPath, 'folder-open', { source: 'download-result' });
     }
 
-    resolveTransferCapability(request) {
+    /** `keep`: only look at the file; the permission is still there for using it afterwards. */
+    resolveTransferCapability(request, { keep = false } = {}) {
         const gameId = request && request.gameId;
         const scope = gameId === 'launcher-portable'
             ? this.launcherTransferScope()
             : gameId === 'launcher-device' ? this.launcherDeviceScope() : this.authorityScope(gameId);
-        return this.capabilityStore.resolveFilesystem({
+        return this.capabilityStore[keep ? 'validateFilesystem' : 'resolveFilesystem']({
             capabilityId: request && request.capabilityId,
             expectedRevision: request && request.expectedRevision,
             operation: request && request.operation,

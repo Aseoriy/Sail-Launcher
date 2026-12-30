@@ -69,6 +69,9 @@ function showProtonInstallation({ document, gameId, invoke, available, getReques
             const percent = task?.phase === 'downloading' && task.total ? ` ${Math.floor(task.received / task.total * 100)}%` : '';
             onlineStatus.textContent = task ? (onlineLabels[task.phase] || task.phase) + percent
                 : !online.available ? 'Component downloads unavailable in this mode.' : checked ? 'Select missing components to install.' : 'Check components to see what is missing.';
+            // Folded away, the section still says what is going on.
+            const summary = document.getElementById('protonComponentsSummary'), suggested = components.filter(item => item.recommended && item.detection === 'not-detected').length;
+            if (summary) summary.textContent = task ? onlineStatus.textContent : suggested ? `${suggested} suggested for this game` : 'Optional';
             onlineStatus.title = task?.detail || 'Common components only. A detection check does not confirm that every game requirement works.';
         }
     }

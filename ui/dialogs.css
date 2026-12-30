@@ -238,7 +238,8 @@
     margin-top: 14px;
 }
 .sail-pick-tools .sail-pick-filter { flex: 1 1 100%; margin-top: 0; }
-.sail-pick-bulk {
+/* :not(#sailPick) outranks the theme and glass rules that paint every button in the accent colour. */
+.sail-pick-bulk:not(#sailPick) {
     padding: 5px 10px !important;
     font-size: 11.5px;
     color: color-mix(in srgb, var(--text-color, #f8fafc) 86%, transparent) !important;
@@ -248,7 +249,7 @@
     box-shadow: none !important;
     transform: none !important;
 }
-.sail-pick-bulk:hover, .sail-pick-bulk:focus-visible { border-color: var(--accent, #a855f7) !important; outline: none; }
+.sail-pick-bulk:not(#sailPick):hover, .sail-pick-bulk:not(#sailPick):focus-visible { border-color: var(--accent, #a855f7) !important; outline: none; }
 .sail-pick-count { margin-left: auto; font-size: 11.5px; opacity: .65; }
 .sail-pick-list {
     display: grid;
@@ -258,7 +259,7 @@
     padding: 2px 4px 2px 0;
     overflow-y: auto;
 }
-.sail-pick-row {
+.sail-pick-row:not(#sailPick) {
     display: flex;
     align-items: center;
     gap: 11px;
@@ -273,13 +274,13 @@
     box-shadow: none !important;
     transform: none !important;
 }
-.sail-pick-row[hidden] { display: none; }
-.sail-pick-row:not(:disabled):hover,
-.sail-pick-row:focus-visible {
+.sail-pick-row:not(#sailPick)[hidden] { display: none; }
+.sail-pick-row:not(#sailPick):not(:disabled):hover,
+.sail-pick-row:not(#sailPick):focus-visible {
     border-color: color-mix(in srgb, var(--accent, #a855f7) 70%, white 8%) !important;
     outline: none;
 }
-.sail-pick-row.is-picked {
+.sail-pick-row:not(#sailPick).is-picked {
     border-color: color-mix(in srgb, var(--accent, #a855f7) 62%, var(--border-color, #334155)) !important;
     background: color-mix(in srgb, var(--accent, #a855f7) 13%, var(--card-bg, #111c2c)) !important;
 }

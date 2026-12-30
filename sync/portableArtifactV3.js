@@ -71,7 +71,7 @@ const BOOLEAN_SETTING_KEYS = new Set([
     'autoSettingsSync', 'enableSourcesPage', 'enableDiscoverPage',
     'themeInfoButtons', 'showSocialSidebar', 'defaultToSteam',
     'enableSaveDetection', 'favoritesFirst', 'keepListCovers', 'muteSounds',
-    'portableMetadataOnly'
+    'portableMetadataOnly', 'allowStoreUninstall'
 ]);
 
 const NUMBER_SETTING_RULES = Object.freeze({
@@ -113,8 +113,8 @@ const GAME_KEYS = new Set([
     'sourceIdentifier', 'sourceTitle', 'sourceVersion', 'installedAt',
     'maintenanceHideInformationIssues', 'dependencyRequirements',
     'configSyncEntries', 'achievementData',
-    // customPortrait (a custom tall cover's small copy) is read since 6.1.1 and not written yet: 6.1.0 refuses a
-    // library that has it. A later release adds it to legacyGame, once 6.1.1 is what people run.
+    // customPortrait (a custom tall cover's small copy) is read since 6.1.1 and written since 6.6.0. 6.1.0 and older
+    // refuse a library that has it.
     'customPortrait'
 ]);
 const SECTION_KEYS = new Set(['id', 'name', 'icon']);
@@ -697,6 +697,21 @@ function safeLegacy(reader, diagnostics, path, key, fallback = undefined) {
     }
 }
 
+function shortened(value, max) {
+    return String(value).slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+// Folders are compared without capitals, so a game in "RPG" and "rpg" keeps the first.
+function distinctTags(tags) {
+    const seen = new Set();
+    return tags.map(tag => shortened(tag, 80)).filter(tag => {
+        const key = tag.toLowerCase();
+        if (!tag || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    }).slice(0, LIMITS.tagsPerGame);
+}
+
 function legacySection(value, index, diagnostics, path) {
     const input = typeof value === 'string' ? { name: value } : value;
     if (!isPlainObject(input)) {
@@ -704,7 +719,7 @@ function legacySection(value, index, diagnostics, path) {
         return null;
     }
     trackUnknownKeys(input, path, new Set(['id', 'name', 'icon', 'customIcon']), diagnostics);
-    const name = safeLegacy(() => stringValue(String(input.name || ''), `${path}.name`, { min: 1, max: 80 }), diagnostics, `${path}.name`, 'name');
+    const name = safeLegacy(() => stringValue(shortened(input.name || '', 80), `${path}.name`, { min: 1, max: 80 }), diagnostics, `${path}.name`, 'name');
     if (!name) return null;
     const id = safeLegacy(() => idValue(input.id || `section-${crypto.createHash('sha256').update(name).digest('hex').slice(0, 16)}`, `${path}.id`), diagnostics, `${path}.id`, 'id');
     if (!id) return null;
@@ -784,12 +799,12 @@ function legacyGame(value, index, diagnostics, path) {
         'romArgs', 'firmwarePath', 'runAsAdmin', 'launchArgs', 'highPriority',
         'saveScanDirectories', 'saveScanPending'
     ]), diagnostics, gameId);
-    const name = safeLegacy(() => stringValue(String(value.name || ''), `${path}.name`, { min: 1, max: 160 }), diagnostics, `${path}.name`, 'name');
-    if (!name) return null;
+    // Too long a name is shortened; the game itself and its play time always stay.
+    const name = safeLegacy(() => stringValue(shortened(value.name || 'Unnamed game', 160), `${path}.name`, { min: 1, max: 160 }), diagnostics, `${path}.name`, 'name', 'Unnamed game');
     const candidate = {
         id: gameId,
         name,
-        tags: Array.isArray(value.tags) ? value.tags.slice(0, LIMITS.tagsPerGame).map(String) : [],
+        tags: Array.isArray(value.tags) ? distinctTags(value.tags) : [],
         isFavorite: !!value.isFavorite,
         addedAt: Number.isFinite(Number(value.addedAt)) && Number(value.addedAt) >= 0 ? Math.round(Number(value.addedAt)) : 0,
         playtime: Number.isFinite(Number(value.playtime)) && Number(value.playtime) >= 0 ? Number(value.playtime) : 0,
@@ -808,7 +823,9 @@ function legacyGame(value, index, diagnostics, path) {
         if (value[key] !== undefined && value[key] !== null && value[key] !== '') candidate[key] = String(value[key]);
     }
     for (const key of ['source', 'sourceIdentifier', 'sourceTitle', 'sourceVersion']) {
-        if (value[key] !== undefined && value[key] !== null && value[key] !== '') candidate[key] = String(value[key]);
+        if (value[key] !== undefined && value[key] !== null && value[key] !== '') {
+            candidate[key] = key === 'sourceIdentifier' ? String(value[key]) : shortened(value[key], key === 'sourceTitle' ? 160 : 80);
+        }
     }
     if (value.installedAt) candidate.installedAt = value.installedAt;
     if (value.maintenanceHideInformationIssues !== undefined) candidate.maintenanceHideInformationIssues = !!value.maintenanceHideInformationIssues;
@@ -825,8 +842,15 @@ function legacyGame(value, index, diagnostics, path) {
     if (Number.isFinite(idlePlaytime) && idlePlaytime > 0) candidate.idlePlaytime = Math.min(idlePlaytime, candidate.playtime);
     // A banner copy that is not a small image stays on the device instead of failing the whole game.
     if (typeof value.customBanner === 'string' && value.customBanner.length <= 32000 && PORTABLE_BANNER.test(value.customBanner)) candidate.customBanner = value.customBanner;
-    // customPortrait is not copied yet (see GAME_KEYS), so it stays in the device overlay on this PC.
-    return safeLegacy(() => validateGame(candidate, path), diagnostics, path, gameId, null);
+    if (typeof value.customPortrait === 'string' && value.customPortrait.length <= 32000 && PORTABLE_BANNER.test(value.customPortrait)) candidate.customPortrait = value.customPortrait;
+    try { return validateGame(candidate, path); } catch (_) { /* One value does not fit; find it below. */ }
+    const kept = { id: gameId, name, tags: [], isFavorite: candidate.isFavorite, addedAt: 0, playtime: 0, lastPlayed: null, playtimeSessionIds: [], configSyncEntries: [] };
+    for (const key of Object.keys(candidate)) {
+        if (key === 'id' || key === 'name') continue;
+        try { validateGame({ ...kept, [key]: candidate[key] }, path); kept[key] = candidate[key]; }
+        catch (_) { recordDrop(diagnostics, `${path}.${key}`, key, 'invalid-legacy-value'); }
+    }
+    return safeLegacy(() => validateGame(kept, path), diagnostics, path, gameId, null);
 }
 
 // Banner copies are the only large thing in a game entry. Past this total the rest stay on the device,
@@ -835,10 +859,13 @@ const PORTABLE_BANNER = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0
 const PORTABLE_BANNER_BUDGET = 2 * 1024 * 1024;
 function withinBannerBudget(games) {
     let used = 0;
-    for (const game of games) {
-        if (!game.customBanner) continue;
-        if (used + game.customBanner.length > PORTABLE_BANNER_BUDGET) delete game.customBanner;
-        else used += game.customBanner.length;
+    // Every wide cover comes before the first tall one: it is the one shown almost everywhere.
+    for (const key of ['customBanner', 'customPortrait']) {
+        for (const game of games) {
+            if (!game[key]) continue;
+            if (used + game[key].length > PORTABLE_BANNER_BUDGET) delete game[key];
+            else used += game[key].length;
+        }
     }
     return games;
 }
@@ -922,6 +949,11 @@ function legacySettings(value, diagnostics, path) {
         }
     }
     if (input.syncV2) candidate.syncV2 = legacySyncSettings(input.syncV2, diagnostics, `${path}.syncV2`);
+    // One value that does not fit must not keep all the others from syncing.
+    for (const key of Object.keys(candidate)) {
+        try { validateSettings({ [key]: candidate[key] }, path); }
+        catch (_) { delete candidate[key]; recordDrop(diagnostics, path, key, 'invalid-legacy-value'); }
+    }
     return safeLegacy(() => validateSettings(candidate, path), diagnostics, path, 'globalSettings', {});
 }
 

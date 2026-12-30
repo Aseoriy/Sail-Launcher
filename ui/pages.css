@@ -169,6 +169,25 @@ body.on-downloads-page #downloadDock:not(.in-notifications) { visibility: hidden
 #downloadsManagerView .is-now .dlpage-main { justify-content: center; gap: 9px; }
 #downloadsManagerView .is-now .dlpage-name { font-size: 19px; font-weight: 700; }
 #downloadsManagerView .is-now .dlpage-state { font-size: 13px; }
+/* The cover starts dim and fills with colour from the bottom as the step goes on. */
+.is-now .dlpage-cover { position: relative; }
+#downloadsManagerView .is-now .dlpage-cover img { position: absolute; inset: 0; filter: grayscale(1) brightness(0.42); }
+#downloadsManagerView .is-now .dlpage-cover .dlm-cover-color { filter: none; clip-path: inset(calc(100% - var(--dl-done, 0%)) 0 0 0); transition: clip-path 1.1s linear; }
+#downloadsManagerView .is-now.is-unknown .dlm-cover-color { animation: dlmBreathe 2.6s ease-in-out infinite alternate; }
+@keyframes dlmBreathe { from { opacity: 0.25; } to { opacity: 0.9; } }
+.dlm-status { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.dlm-status .dlpage-state { min-width: 0; }
+.dlm-step-icon { flex: none; width: 20px; height: 20px; overflow: hidden; fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.dlm-step-icon.is-busy.is-download .moves { animation: dlmDrop 1.5s cubic-bezier(0.4, 0, 0.4, 1) infinite; }
+.dlm-step-icon.is-busy.is-unpack .moves { animation: dlmRise 1.5s cubic-bezier(0.4, 0, 0.4, 1) infinite; }
+.dlm-step-icon.is-busy.is-check .moves { animation: dlmScan 1.3s ease-in-out infinite alternate; }
+@keyframes dlmDrop { from { transform: translateY(-9px); opacity: 0; } 45%, 70% { transform: none; opacity: 1; } to { transform: translateY(5px); opacity: 0; } }
+@keyframes dlmRise { from { transform: translateY(8px); opacity: 0; } 45%, 70% { transform: none; opacity: 1; } to { transform: translateY(-7px); opacity: 0; } }
+@keyframes dlmScan { from { transform: none; } to { transform: translateY(8px); } }
+.is-now .dl-stage-strip.is-new-step .current { animation: dlmStep 0.45s cubic-bezier(0.22, 1.4, 0.36, 1); }
+@keyframes dlmStep { from { transform: scale(0.8); opacity: 0; } to { transform: none; } }
+:is(body.less-animations, body.reduce-motion) :is(.dlm-step-icon .moves, .dlm-cover-color, .dl-stage-strip .current) { animation: none !important; transition: none !important; }
+body.window-inactive :is(.dlm-step-icon .moves, .dlm-cover-color) { animation-play-state: paused !important; }
 .dlm-progress { display: flex; align-items: center; gap: 14px; }
 .dlm-progress .dlpage-track { flex: 1; height: 9px; }
 .dlm-percent { min-width: 48px; text-align: right; font-size: 18px; font-weight: 750; font-variant-numeric: tabular-nums; }

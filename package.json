@@ -1,7 +1,7 @@
 {
   "name": "sail-launcher",
   "productName": "Sail Launcher",
-  "version": "6.5.0",
+  "version": "6.6.0",
   "description": "Pookie's custom launcher for games",
   "desktopName": "com.aseoriy.saillauncher.desktop",
   "author": "Aseoriy",
@@ -12,6 +12,7 @@
     "start": "node scripts/start.cjs",
     "dev:linux": "node scripts/start-dev.cjs",
     "build:native": "node scripts/build-native.cjs",
+    "build:aria2": "node scripts/build-aria2.cjs",
     "install:electron": "install-electron",
     "rebuild:linux": "electron-rebuild --version 44.2.0 --arch x64 --force --only register-scheme --sequential --build-from-source",
     "build:linux:dir": "node scripts/build.cjs --linux --x64 --dir --publish never",
@@ -22,7 +23,7 @@
     "build": "node scripts/build.cjs --win nsis --publish never",
     "test": "node --test tests/*.test.js",
     "test:electron-security": "node tests/run-electron-security.js",
-    "check": "node --check main.js && node --check cloudSync.js && node --check accounts/profileStore.js && node --check accounts/accountService.js && node --check accounts/sailCloud.js && node --check accounts/ipc.js && node --check accounts/cloudSyncBase.js && node --check security/ipcAuthorization.js && node --check security/navigationPolicy.js && node --check security/remoteData.js && node --check security/remoteDataWorker.js && node --check sync/syncV2.js && node --check maintenance/ludusavi.js && node --check runtime/recoveryJournal.js && node --check runtime/mods/index.js && node --check runtime/nexusSignIn.js && node --check runtime/launcherUpdate.js && node --check runtime/gameUninstall.js && node --check runtime/imageLinks.js && node --check runtime/downloadHostResolvers.js && node --check runtime/systemBrowserResolver.js && node --check runtime/downloadJobCleanup.js && node --check runtime/downloadIpc.js && node --check runtime/downloadQuarantine.js && node --check runtime/browserDownloadIntents.js && node --check runtime/downloadWorkCoordinator.js && node --check runtime/ownedChildProcess.js && node --check runtime/ownedWorker.js && node --check runtime/archiveExtractWorker.js && node --check runtime/downloadPreparationWorker.js && node --check runtime/aria2Rpc.js && node --check runtime/downloadQueueStore.js && node --check runtime/downloadPreflight.js && node --check runtime/gameImportScans.js && node --check runtime/windowsSteamLibraries.js && node --check runtime/fullscreenGameYield.js && node --check ui/controllerNav.js && node --check runtime/steamPlaySessions.js && node --check runtime/discordGamePresence.js && node --check runtime/steamPlayData.js && node --check ui/downloadQueueLogic.js && node --check ui/downloadJobProgress.js && node --check ui/toasts.js && node --check ui/settingsSearch.js && node --check achievements/achievementLogic.js && node --check achievements/achievementParsers.js && node --check achievements/achievementDiscovery.js && node --check achievements/steamAchievements.js && node --check achievements/achievementService.js && node --check achievements/achievementView.js && node --check achievements/ipc.js && node --check ui/achievements.js && node --check ui/remoteJson.js && node --check ui/steamStoreArt.js && node --check ui/downloadSourceLogic.js && node --check ui/downloadQuarantine.js && node --test tests/*.test.js && npm --prefix cloudflare-worker run check"
+    "check": "node --check main.js && node --check cloudSync.js && node --check accounts/profileStore.js && node --check accounts/accountService.js && node --check accounts/sailCloud.js && node --check accounts/ipc.js && node --check accounts/cloudSyncBase.js && node --check security/ipcAuthorization.js && node --check security/navigationPolicy.js && node --check security/remoteData.js && node --check security/remoteDataWorker.js && node --check sync/syncV2.js && node --check maintenance/ludusavi.js && node --check runtime/recoveryJournal.js && node --check runtime/mods/index.js && node --check runtime/nexusSignIn.js && node --check runtime/launcherUpdate.js && node --check runtime/gameUninstall.js && node --check runtime/imageLinks.js && node --check runtime/launcherLog.js && node --check runtime/reportPrivacy.js && node --check runtime/problemReport.js && node --check ui/problemReport.js && node --check runtime/downloadHostResolvers.js && node --check runtime/systemBrowserResolver.js && node --check runtime/downloadJobCleanup.js && node --check runtime/downloadIpc.js && node --check runtime/downloadQuarantine.js && node --check runtime/browserDownloadIntents.js && node --check runtime/downloadWorkCoordinator.js && node --check runtime/ownedChildProcess.js && node --check runtime/ownedWorker.js && node --check runtime/archiveExtractWorker.js && node --check runtime/downloadPreparationWorker.js && node --check runtime/aria2Rpc.js && node --check runtime/downloadQueueStore.js && node --check runtime/downloadPreflight.js && node --check runtime/gameImportScans.js && node --check runtime/windowsSteamLibraries.js && node --check runtime/windowsSteamClient.js && node --check runtime/gameHandover.js && node --check runtime/proton/steamUpdates.js && node --check runtime/linuxTorrentTransfer.js && node --check runtime/windowsEpicLibrary.js && node --check runtime/steamGridDb.js && node --check ui/coverBrowser.js && node --check runtime/fullscreenGameYield.js && node --check ui/controllerNav.js && node --check runtime/steamPlaySessions.js && node --check runtime/discordGamePresence.js && node --check runtime/steamPlayData.js && node --check ui/downloadQueueLogic.js && node --check ui/downloadJobProgress.js && node --check ui/toasts.js && node --check ui/settingsSearch.js && node --check achievements/achievementLogic.js && node --check achievements/achievementParsers.js && node --check achievements/achievementDiscovery.js && node --check achievements/steamAchievements.js && node --check achievements/achievementService.js && node --check achievements/achievementView.js && node --check achievements/ipc.js && node --check ui/achievements.js && node --check ui/remoteJson.js && node --check ui/steamStoreArt.js && node --check ui/downloadSourceLogic.js && node --check ui/downloadQuarantine.js && node --test tests/*.test.js && npm --prefix cloudflare-worker run check"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.109.0",
@@ -72,7 +73,7 @@
       "synopsis": "Customizable game launcher",
       "maintainer": "Aseoriy <alissatorz@gmail.com>",
       "artifactName": "Sail-Launcher-${version}-${arch}.${ext}",
-      "extraResources": [{ "from": "native/linux/x64/sail-native", "to": "native/sail-native" }]
+      "extraResources": [{ "from": "native/linux/x64/sail-native", "to": "native/sail-native" }, { "from": "native/linux/x64/aria2c", "to": "native/aria2c" }, { "from": "native/linux/aria2", "to": "native/aria2-licence" }]
     },
     "win": {
       "target": "nsis",

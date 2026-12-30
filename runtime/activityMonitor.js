@@ -24,6 +24,7 @@ class ActivityMonitor {
         this.sessions = this.read();
         this.dirty = false;
         this.primed = false;
+        this.controllerStatus = null;
     }
 
     read() {
@@ -82,6 +83,8 @@ class ActivityMonitor {
         const idle = now - lastInput >= this.idleLimitMs;
         for (const session of running) {
             const record = this.sessions[session.sessionId] || (this.sessions[session.sessionId] = { idleMs: 0, countedUntil: session.startedAt });
+            // How the controllers were seen, for the note forget() leaves behind.
+            if (this.controllers && this.controllers.status) this.controllerStatus = this.controllers.status();
             if (!idle) continue;
             const from = Math.max(lastInput, record.countedUntil, session.startedAt);
             if (now > from) { record.idleMs += now - from; record.countedUntil = now; this.dirty = true; }
@@ -100,8 +103,18 @@ class ActivityMonitor {
         return record ? Math.round(record.idleMs / 1000) : 0;
     }
 
+    // Keeps the last session's numbers on this device, so wrong idle time can be traced afterwards.
+    noteLastSession(record) {
+        if (!this.filePath) return;
+        try {
+            fs.writeFileSync(path.join(path.dirname(this.filePath), 'activity-last-session.json'),
+                JSON.stringify({ endedAt: this.now(), idleSeconds: Math.round(record.idleMs / 1000), controllers: this.controllerStatus || null }));
+        } catch (error) { console.error('Last session activity could not be noted:', error.message); }
+    }
+
     forget(sessionId) {
         if (!this.sessions[sessionId]) return;
+        this.noteLastSession(this.sessions[sessionId]);
         delete this.sessions[sessionId];
         this.dirty = true;
         this.persist();

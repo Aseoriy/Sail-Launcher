@@ -6,6 +6,8 @@ const WebSocket = require('ws');
 const { SailCloudClient, sha256 } = require('./sailCloud');
 const { DeviceIdentity } = require('./deviceIdentity');
 const { parseVersionTargets } = require('../ui/launcherLogic');
+
+const ALERT_TABLES = { all: 'alerts', specific: 'version_alerts' };
 const {
     PORTABLE_SCHEMA,
     admitPortableArtifact,
@@ -14,6 +16,7 @@ const {
     validatePortableArtifact
 } = require('../sync/portableArtifactV3');
 
+const LAUNCHER_COPY = 'launcher-config:portable';
 const SAIL_SUPABASE_URL = 'https://vglpzpffejwgttlqrums.supabase.co';
 const SAIL_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_BaNykIu4jFs-B1hVAd2Y1A_71t1BK2e';
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -524,6 +527,8 @@ class AccountService {
         this.artifactBytesCache = new Map();
         this.remoteIdentityAliases = emptyRemoteIdentityAliases();
         this.remoteIdentityInFlight = new Map();
+        this.lookedUpIdentities = null;
+        this.identitiesPath = path.join(app.getPath('userData'), 'cloud-identities.json');
     }
 
     recordAuth(message) {
@@ -540,6 +545,61 @@ class AccountService {
         this.artifactBytesCache = new Map();
         this.remoteIdentityAliases = emptyRemoteIdentityAliases();
         this.remoteIdentityInFlight = new Map();
+        this.lookedUpIdentities = null;
+    }
+
+    // Which cloud profile, library and preset each one on this PC belongs to. Kept between starts, so renaming
+    // one on another PC does not make a second one in the cloud.
+    knownIdentities(accountId) {
+        if (this.remoteIdentityAliases && this.remoteIdentityAliases.accountId === accountId) return this.remoteIdentityAliases;
+        try {
+            const saved = JSON.parse(fs.readFileSync(this.identitiesPath, 'utf8'));
+            if (saved.accountId !== accountId) return null;
+            const pairs = value => new Map((Array.isArray(value) ? value : []).filter(pair => Array.isArray(pair) && pair.length === 2
+                && pair.every(part => typeof part === 'string')));
+            return { ...emptyRemoteIdentityAliases(), accountId, profiles: pairs(saved.profiles), libraries: pairs(saved.libraries), presets: pairs(saved.presets) };
+        } catch (_) { return null; }
+    }
+
+    rememberIdentities(aliases) {
+        const text = JSON.stringify({ accountId: aliases.accountId, profiles: [...aliases.profiles], libraries: [...aliases.libraries], presets: [...aliases.presets] });
+        if (!this.identitiesPath || this.savedIdentities === text) return;
+        try {
+            fs.writeFileSync(this.identitiesPath + '.tmp', text, { mode: 0o600 });
+            fs.renameSync(this.identitiesPath + '.tmp', this.identitiesPath);
+            this.savedIdentities = text;
+        } catch (error) { console.warn('Cloud profile matches were not saved:', error.code || error.message); }
+    }
+
+    async matchRemoteIdentities(account, artifact) {
+        const [profilesResult, librariesResult, presetsResult] = await Promise.all([
+            this.client.from('launcher_profiles').select('id,name,updated_at'),
+            this.client.from('launcher_libraries').select('id,profile_id,name,updated_at'),
+            this.client.from('launcher_presets').select('id,profile_id,name,updated_at')
+        ]);
+        for (const result of [profilesResult, librariesResult, presetsResult]) {
+            if (result.error) throw result.error;
+        }
+        const reconciled = reconcilePortableIdentities(artifact, {
+            profiles: profilesResult.data,
+            libraries: librariesResult.data,
+            presets: presetsResult.data
+        }, account.user.id, this.knownIdentities(account.user.id));
+        return { reconciled, profilesResult, librariesResult, presetsResult };
+    }
+
+    // Only reads. A PC whose profile was made here has other ids than the cloud; without this it asks for its
+    // own ids and believes that the cloud has no copy.
+    async lookUpIdentities(controlPlane, profileId, libraryId) {
+        if (!controlPlane) return;
+        const account = await this.state();
+        if (!account.signedIn || this.remoteIdentityReady(account.user.id, profileId, libraryId)) return;
+        const known = this.lookedUpIdentities;
+        if (known && known.accountId === account.user.id && known.scope === `${profileId}|${libraryId}`) return;
+        const { reconciled, profilesResult } = await this.matchRemoteIdentities(account, this.controlPlaneArtifact(controlPlane));
+        const found = (profilesResult.data || []).some(row => String(row.id).toLowerCase() === reconciled.aliases.profiles.get(String(profileId)));
+        // Without a cloud profile yet it is asked again next time: another PC may make one meanwhile.
+        this.lookedUpIdentities = { ...reconciled.aliases, scope: found ? `${profileId}|${libraryId}` : '' };
     }
 
     readSignedOutNotice() {
@@ -931,6 +991,13 @@ class AccountService {
         if (!admin.authorized) throw new Error('This Sail Hub account is not authorized to publish launcher alerts.');
 
         const audience = payload.audience === 'specific' ? 'specific' : 'all';
+        const row = this.alertRow(payload, audience);
+        const { error } = await this.client.from(ALERT_TABLES[audience]).insert(row);
+        if (error) throw error;
+        return { published: true, audience, email: admin.email };
+    }
+
+    alertRow(payload, audience) {
         const row = {
             message: String(payload.message || '').trim(),
             type: ['info', 'warning', 'critical'].includes(payload.type) ? payload.type : 'info',
@@ -945,11 +1012,54 @@ class AccountService {
                 : [];
             if (!row.target_versions.length) throw new Error('Add at least one target version.');
         }
+        return row;
+    }
 
-        const table = audience === 'specific' ? 'version_alerts' : 'alerts';
-        const { error } = await this.client.from(table).insert(row);
+    // Which alert is meant: global alerts have a number as id, version alerts a UUID.
+    alertTarget(payload = {}) {
+        const audience = payload.audience === 'specific' ? 'specific' : 'all';
+        const id = String(payload.id || '');
+        if (!(audience === 'specific' ? /^[0-9a-f-]{36}$/i : /^[1-9]\d{0,18}$/).test(id)) throw new Error('Unknown alert.');
+        return { audience, id, table: ALERT_TABLES[audience] };
+    }
+
+    async listAlerts() {
+        await this.requireAlertAdmin();
+        const columns = 'id,created_at,message,type,action_text,action_url,active';
+        const [all, specific] = await Promise.all([
+            this.client.from('alerts').select(columns).order('created_at', { ascending: false }).limit(100),
+            this.client.from('version_alerts').select(`${columns},target_versions`).order('created_at', { ascending: false }).limit(100)
+        ]);
+        if (all.error || specific.error) throw all.error || specific.error;
+        return [...(all.data || []).map(row => ({ ...row, audience: 'all' })), ...(specific.data || []).map(row => ({ ...row, audience: 'specific' }))]
+            .map(row => ({ ...row, id: String(row.id) }))
+            .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+    }
+
+    async updateAlert(payload = {}) {
+        await this.requireAlertAdmin();
+        const { audience, id, table } = this.alertTarget(payload);
+        return this.changeAlert(this.client.from(table).update(this.alertRow(payload, audience)).eq('id', id));
+    }
+
+    async setAlertActive(payload = {}) {
+        await this.requireAlertAdmin();
+        const { id, table } = this.alertTarget(payload);
+        return this.changeAlert(this.client.from(table).update({ active: payload.active === true }).eq('id', id));
+    }
+
+    async deleteAlert(payload = {}) {
+        await this.requireAlertAdmin();
+        const { id, table } = this.alertTarget(payload);
+        return this.changeAlert(this.client.from(table).delete().eq('id', id));
+    }
+
+    // The database answers without an error when its rules let nothing change, so the changed row is asked for.
+    async changeAlert(request) {
+        const { data, error } = await request.select('id');
         if (error) throw error;
-        return { published: true, audience, email: admin.email };
+        if (!Array.isArray(data) || data.length !== 1) throw new Error('Nothing was changed. It may be gone already, press Refresh.');
+        return { id: String(data[0].id) };
     }
 
     async requireAlertAdmin() {
@@ -1003,6 +1113,13 @@ class AccountService {
         const { error } = await this.client.from('launcher_update_directives').update({ active: payload.active === true }).eq('id', id);
         if (error) throw error;
         return { id, active: payload.active === true };
+    }
+
+    async deleteUpdateDirective(payload = {}) {
+        await this.requireAlertAdmin();
+        const id = String(payload.id || '');
+        if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error('Unknown rollback or re-update.');
+        return this.changeAlert(this.client.from('launcher_update_directives').delete().eq('id', id).eq('active', false));
     }
 
     async listRemoteControlPlane(options = {}) {
@@ -1243,7 +1360,8 @@ class AccountService {
     resolveCloudIdentity(kind, value) {
         const clean = String(value || '').trim();
         if (!clean) return null;
-        const aliases = this.remoteIdentityAliases || emptyRemoteIdentityAliases();
+        const written = this.remoteIdentityAliases || emptyRemoteIdentityAliases();
+        const aliases = written.accountId || !this.lookedUpIdentities ? written : this.lookedUpIdentities;
         const aliasMap = aliases[kind];
         if (aliasMap && aliasMap.has(clean)) return aliasMap.get(clean);
         const scopedKinds = new Set(['profiles', 'libraries', 'presets']);
@@ -1261,20 +1379,10 @@ class AccountService {
             && (!libraryId || aliases.libraries.has(String(libraryId)));
     }
 
-    async writeControlPlaneIdentities(account, artifact) {
-        const [profilesResult, librariesResult, presetsResult] = await Promise.all([
-            this.client.from('launcher_profiles').select('id,name,updated_at'),
-            this.client.from('launcher_libraries').select('id,profile_id,name,updated_at'),
-            this.client.from('launcher_presets').select('id,profile_id,name,updated_at')
-        ]);
-        for (const result of [profilesResult, librariesResult, presetsResult]) {
-            if (result.error) throw result.error;
-        }
-        const reconciled = reconcilePortableIdentities(artifact, {
-            profiles: profilesResult.data,
-            libraries: librariesResult.data,
-            presets: presetsResult.data
-        }, account.user.id, this.remoteIdentityAliases);
+    // `open`: the profile, library and preset that are open on this PC. The others may be older here than in the
+    // cloud, because only the open ones are compared with it, so what the cloud already has of them stays as it is.
+    async writeControlPlaneIdentities(account, artifact, open = null) {
+        const { reconciled, profilesResult, librariesResult, presetsResult } = await this.matchRemoteIdentities(account, artifact);
         const remoteArtifact = reconciled.artifact;
         const profiles = remoteArtifact.profiles.map(row => ({
             id: row.id,
@@ -1303,10 +1411,20 @@ class AccountService {
             ...(row.updatedAt ? { updated_at: row.updatedAt } : {})
         }));
         const byProfile = row => String(row.profile_id || '').toLowerCase();
+        const openIds = open && {
+            profile: reconciled.aliases.profiles.get(open.profileId),
+            library: reconciled.aliases.libraries.get(open.libraryId),
+            preset: reconciled.aliases.presets.get(open.presetId)
+        };
+        const writable = (rows, remote, openId) => {
+            if (!open) return rows;
+            const known = new Set((remote || []).map(row => String(row.id).toLowerCase()));
+            return rows.filter(row => row.id === openId || !known.has(String(row.id).toLowerCase()));
+        };
         const writes = [
-            ['launcher_profiles', planIdentityWrites(profiles, profilesResult.data, () => '')],
-            ['launcher_libraries', planIdentityWrites(libraries, librariesResult.data, byProfile)],
-            ['launcher_presets', planIdentityWrites(presets, presetsResult.data, byProfile)]
+            ['launcher_profiles', planIdentityWrites(writable(profiles, profilesResult.data, openIds?.profile), profilesResult.data, () => '')],
+            ['launcher_libraries', planIdentityWrites(writable(libraries, librariesResult.data, openIds?.library), librariesResult.data, byProfile)],
+            ['launcher_presets', planIdentityWrites(writable(presets, presetsResult.data, openIds?.preset), presetsResult.data, byProfile)]
         ];
         for (const [table, plan] of writes) {
             for (const batch of [plan.staged, plan.rows]) {
@@ -1317,29 +1435,30 @@ class AccountService {
             }
         }
         this.remoteIdentityAliases = reconciled.aliases;
-        return { artifact: remoteArtifact, profiles, libraries, presets };
+        this.rememberIdentities(reconciled.aliases);
+        return { artifact: remoteArtifact, profiles, libraries, presets, openIds };
     }
 
-    async reconcileControlPlaneIdentities(account, artifact) {
+    async reconcileControlPlaneIdentities(account, artifact, open = null) {
         if (!this.remoteIdentityInFlight) this.remoteIdentityInFlight = new Map();
-        const accountId = account.user.id;
-        if (this.remoteIdentityInFlight.has(accountId)) return this.remoteIdentityInFlight.get(accountId);
-        const operation = this.writeControlPlaneIdentities(account, artifact);
-        this.remoteIdentityInFlight.set(accountId, operation);
+        const key = open ? [account.user.id, open.profileId, open.libraryId, open.presetId].join('|') : account.user.id;
+        if (this.remoteIdentityInFlight.has(key)) return this.remoteIdentityInFlight.get(key);
+        const operation = this.writeControlPlaneIdentities(account, artifact, open);
+        this.remoteIdentityInFlight.set(key, operation);
         try {
             return await operation;
         } finally {
-            if (this.remoteIdentityInFlight.get(accountId) === operation) {
-                this.remoteIdentityInFlight.delete(accountId);
+            if (this.remoteIdentityInFlight.get(key) === operation) {
+                this.remoteIdentityInFlight.delete(key);
             }
         }
     }
 
-    async ensureControlPlaneIdentity(payload, expected = {}, account = null) {
+    async ensureControlPlaneIdentity(payload, expected = {}, account = null, open = null) {
         const currentAccount = account || await this.state();
         if (!currentAccount.signedIn) throw new Error('Sign in to sync launcher profiles.');
         if (!this.remoteIdentityReady(currentAccount.user.id, expected.profileId, expected.libraryId)) {
-            await this.reconcileControlPlaneIdentities(currentAccount, this.controlPlaneArtifact(payload));
+            await this.reconcileControlPlaneIdentities(currentAccount, this.controlPlaneArtifact(payload), open);
         }
         if (!this.remoteIdentityReady(currentAccount.user.id, expected.profileId, expected.libraryId)) {
             throw new Error('The active launcher profile could not be prepared for Sail Cloud.');
@@ -1350,13 +1469,14 @@ class AccountService {
         };
     }
 
-    async upsertControlPlane(payload = {}) {
+    async upsertControlPlane(payload = {}, open = null) {
         const account = await this.state();
         if (!account.signedIn) throw new Error('Sign in to sync launcher profiles.');
-        const reconciled = await this.reconcileControlPlaneIdentities(account, this.controlPlaneArtifact(payload));
-        const { artifact, libraries, presets } = reconciled;
+        const reconciled = await this.reconcileControlPlaneIdentities(account, this.controlPlaneArtifact(payload), open);
+        const { artifact, libraries, presets, openIds } = reconciled;
         for (const library of libraries) {
             const current = await this.findArtifact(library.profile_id, `library:${library.id}`);
+            if (current && openIds && library.id !== openIds.library) continue;
             await this.uploadJsonArtifactIfChanged(account.user.id, {
                 profileId: library.profile_id,
                 libraryId: library.id,
@@ -1367,6 +1487,7 @@ class AccountService {
         }
         for (const preset of presets) {
             const current = await this.findArtifact(preset.profile_id, `preset:${preset.id}`);
+            if (current && openIds && preset.id !== openIds.preset) continue;
             await this.uploadJsonArtifactIfChanged(account.user.id, {
                 profileId: preset.profile_id,
                 artifactType: 'preset',
@@ -1473,7 +1594,7 @@ class AccountService {
             await this.ensureControlPlaneIdentity(controlPlane, {
                 profileId: payload.profileId,
                 libraryId: payload.libraryId
-            }, account);
+            }, account, payload.open || null);
         }
         const digest = sha256(bytes);
         const prepareUpload = async () => {
@@ -1483,8 +1604,11 @@ class AccountService {
                 gameId: this.resolveCloudIdentity('games', payload.gameId),
                 configEntryId: this.resolveCloudIdentity('configEntries', payload.configEntryId)
             };
-            const current = await this.findArtifact(route.profileId, logicalKey);
-            if (current && current.content_hash === digest) {
+            const { key, artifact: current } = logicalKey === LAUNCHER_COPY ? await this.findLauncherCopy(route.profileId, route.libraryId)
+                : { key: logicalKey, artifact: await this.findArtifact(route.profileId, logicalKey) };
+            // The same content again would only push out an older version people could go back to.
+            const alreadyThere = payload.unchangedSince > 0 && current && Number(current.revision) === payload.unchangedSince;
+            if (current && (current.content_hash === digest || alreadyThere)) {
                 return {
                     unchanged: {
                         artifact_id: current.id,
@@ -1497,7 +1621,7 @@ class AccountService {
                 request: {
                     ...route,
                     artifactType: payload.artifactType,
-                    logicalKey,
+                    logicalKey: key,
                     expectedRevision: payload.expectedRevision === undefined
                         ? (current ? current.revision : 0)
                         : payload.expectedRevision,
@@ -1515,19 +1639,32 @@ class AccountService {
         }
 
         this.remoteIdentityAliases = emptyRemoteIdentityAliases();
-        await this.reconcileControlPlaneIdentities(account, controlPlane);
+        await this.reconcileControlPlaneIdentities(account, controlPlane, payload.open || null);
         prepared = await prepareUpload();
         if (prepared.unchanged) return prepared.unchanged;
         return this.sailCloud.uploadBytes(prepared.request, bytes);
     }
 
+    /**
+     * Every library of a profile has its own launcher copy. The one that was uploaded first keeps the old key, which was
+     * the only one up to 6.5 and is remembered in the cloud as that library's.
+     */
+    async findLauncherCopy(profileId, libraryId) {
+        const first = await this.findArtifact(profileId, LAUNCHER_COPY);
+        if (!libraryId || !first || first.library_id === libraryId) return { key: LAUNCHER_COPY, artifact: first };
+        const key = `${LAUNCHER_COPY}:${libraryId}`, own = await this.findArtifact(profileId, key);
+        return own || first.library_id ? { key, artifact: own } : { key: LAUNCHER_COPY, artifact: first };
+    }
+
     async listCloudVersions(payload = {}) {
+        await this.lookUpIdentities(payload.controlPlane, payload.profileId, payload.libraryId);
         const profileId = this.resolveCloudIdentity('profiles', payload.profileId);
         const libraryId = this.resolveCloudIdentity('libraries', payload.libraryId);
         const gameId = payload.gameId === 'launcher-portable'
             ? null
             : this.resolveCloudIdentity('games', payload.gameId);
-        const artifact = await this.findArtifact(profileId, payload.logicalKey);
+        const artifact = payload.logicalKey === LAUNCHER_COPY ? (await this.findLauncherCopy(profileId, libraryId)).artifact
+            : await this.findArtifact(profileId, payload.logicalKey);
         if (!artifact) return [];
         if (payload.expectedArtifactType && artifact.artifact_type !== payload.expectedArtifactType) {
             throw new Error('That Sail Cloud item has the wrong artifact type.');
@@ -1542,6 +1679,7 @@ class AccountService {
     }
 
     async downloadCloudFile(payload = {}) {
+        await this.lookUpIdentities(payload.controlPlane, payload.profileId, payload.libraryId);
         const profileId = this.resolveCloudIdentity('profiles', payload.profileId);
         const libraryId = this.resolveCloudIdentity('libraries', payload.libraryId);
         const gameId = payload.gameId === 'launcher-portable'
@@ -1549,19 +1687,21 @@ class AccountService {
             : this.resolveCloudIdentity('games', payload.gameId);
         const artifact = payload.artifactId
             ? await this.findArtifactById(profileId, payload.artifactId)
-            : await this.findArtifact(profileId, payload.logicalKey);
+            : payload.logicalKey === LAUNCHER_COPY ? (await this.findLauncherCopy(profileId, libraryId)).artifact
+                : await this.findArtifact(profileId, payload.logicalKey);
         if (!artifact) throw new Error('That Sail Cloud item has no uploaded version.');
         if (payload.expectedArtifactType && artifact.artifact_type !== payload.expectedArtifactType) {
             throw new Error('That Sail Cloud item has the wrong artifact type.');
         }
-        if (payload.logicalKey && artifact.logical_key !== payload.logicalKey) {
+        const isLauncherCopy = artifact.logical_key === LAUNCHER_COPY || artifact.logical_key === `${LAUNCHER_COPY}:${libraryId}`;
+        if (payload.logicalKey && artifact.logical_key !== payload.logicalKey && !(payload.logicalKey === LAUNCHER_COPY && isLauncherCopy)) {
             throw new Error('That Sail Cloud item does not match the requested data type.');
         }
         if (libraryId && artifact.library_id && artifact.library_id !== libraryId) {
             throw new Error('That Sail Cloud item belongs to another launcher library.');
         }
         if (payload.gameId === 'launcher-portable') {
-            if (artifact.logical_key !== 'launcher-config:portable') {
+            if (!isLauncherCopy) {
                 throw new Error('That Sail Cloud item is not a portable launcher configuration.');
             }
         } else if (payload.gameId) {

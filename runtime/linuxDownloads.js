@@ -6,15 +6,18 @@ const { privateDirectory, privateRead, save, scopeKey } = require('./proton/mana
 const { fileIdentity, identityMatches } = require('../security/capabilityStore');
 const discovery = require('./linuxGameDiscovery');
 const native = require('./native/protocol');
-const { installer, discover } = require('./proton/prerequisites');
+const { installer, repack, discover } = require('./proton/prerequisites');
+const repacks = require('./linuxRepack');
+const torrents = require('./linuxTorrentTransfer');
 const ACTIVE = new Set(['downloading', 'extracting', 'reviewing', 'publishing']);
+const RUNNING = new Set(['checking', 'starting', 'running', 'waiting', 'tracking-lost']);
 const RECORD_LIMIT = 256, PRUNE_ABOVE = 200;
 const safeError = error => String(error.message || error).replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 500);
 
 class LinuxDownloads {
-    constructor({ root, defaultRoot, getStore, getManager, registry, work, activeDownloads, dialog, authorize, resolveExecution, metadata, emit, browserResolve = null, removeDirectory = null, resolveDirect = null, browserDownload = null }) {
-        Object.assign(this, { root, defaultRoot, getStore, getManager, registry, work, activeDownloads, dialog, authorize, resolveExecution, metadata, emit, browserResolve, removeDirectory, resolveDirect, browserDownload });
-        this.operations = new Map(); this.reviews = new Set(); this.records = new Map(); this.initialized = false;
+    constructor({ root, defaultRoot, getStore, getManager, registry, work, activeDownloads, dialog, authorize, resolveExecution, metadata, emit, browserResolve = null, removeDirectory = null, resolveDirect = null, browserDownload = null, torrentPool = () => null, trash = null, retryDelays = [2000, 5000, 10000, 20000, 30000, 60000] }) {
+        Object.assign(this, { root, defaultRoot, getStore, getManager, registry, work, activeDownloads, dialog, authorize, resolveExecution, metadata, emit, browserResolve, removeDirectory, resolveDirect, browserDownload, torrentPool, trash, retryDelays });
+        this.repackPoll = 1500; this.repackTries = 10; this.operations = new Map(); this.reviews = new Set(); this.records = new Map(); this.initialized = false;
     }
     initialize() {
         if (this.initialized) return;
@@ -40,7 +43,8 @@ class LinuxDownloads {
             // A paused download keeps its request and staging folder, so it can resume after a restart.
             // Records from older versions have no saved request and cannot.
             if (record.phase === 'paused' && !this.resumable(record)) { record.phase = 'interrupted'; record.error = 'This download was paused when Sail closed. Its files were kept; remove it and start the download again.'; this.write(record); }
-            if (ACTIVE.has(record.phase)) { record.phase = 'interrupted'; record.error = 'Download preparation was interrupted. Existing files were kept; import the saved archive or start a new download.'; this.write(record); }
+            if (ACTIVE.has(record.phase)) { record.phase = 'interrupted'; record.error = this.resumable(record) ? 'Sail closed during this download. Resume it to go on where it stopped.'
+                : 'Download preparation was interrupted. Existing files were kept; import the saved archive or start a new download.'; this.write(record); }
         }
         this.prune();
         this.initialized = true;
@@ -70,6 +74,7 @@ class LinuxDownloads {
                 const stat = fs.lstatSync(path.join(incoming, name));
                 if (stat.isFile()) downloadedBytes += stat.size;
             }
+            for (const entry of fs.readdirSync(record.folder, { withFileTypes: true })) if (entry.isDirectory() && torrents.FOLDER.test(entry.name)) downloadedBytes += torrents.bytesIn(path.join(record.folder, entry.name));
         } catch (_) { return {}; }
         const links = record.request ? (record.request.links?.length || (record.request.url ? 1 : 0)) : 0;
         const parts = Object.values(record.parts || {});
@@ -83,6 +88,10 @@ class LinuxDownloads {
         const request = record.request;
         return record.published !== true && !!request && typeof request === 'object' && typeof request.installDir === 'string'
             && (Array.isArray(request.links) && request.links.length > 0 || typeof request.url === 'string' && request.url !== '');
+    }
+    // Paused, broken off, or cut short by Sail closing: the next start goes on with what is already there.
+    continuable(record) {
+        return ['paused', 'failed', 'interrupted'].includes(record.phase) && !this.operations.has(record.id) && this.resumable(record) && fs.existsSync(record.folder);
     }
     recordName(id) { return crypto.createHash('sha256').update(id).digest('hex') + '.json'; }
     write(record) {
@@ -147,7 +156,7 @@ class LinuxDownloads {
         const games = new Set(this.getStore().loadActiveSnapshot().myGames.map(game => String(game.id)));
         return { scope, downloads: [...this.records.values()].filter(record => record.scope.profileId === scope.profileId && record.scope.libraryId === scope.libraryId)
             .map(record => record.scope.gameId === 'launcher-device' || !games.has(record.scope.gameId) ? { id: record.id, phase: games.has(record.scope.gameId) ? record.phase : record.published ? 'saved' : record.phase, gameName: record.gameName, error: record.error || '', canAdopt: record.published === true,
-                canResume: record.phase === 'paused' && !this.operations.has(record.id) && this.resumable(record), ...this.transferred(record) }
+                canResume: this.continuable(record), ...this.transferred(record) }
                 : { ...this.status(record.scope.gameId), gameName: record.gameName }) };
     }
     async adopt(event, { id }) {
@@ -169,12 +178,10 @@ class LinuxDownloads {
         this.sameScope(record); this.validateFolder(record); this.authorize(event);
         // The same game may already be in the library without an install on this PC (synced from
         // another PC); attach the download to it rather than adding a second copy.
-        const sameGame = existing ? null : store.uninstalledGameNamed(record.gameName);
-        const result = existing ? { gameId: existing.id }
-            : sameGame ? store.attachDownloadedFolder(sameGame, record.folder)
-            : store.registerDownloadedGameProposal({ gameName: record.gameName, folderPath: record.folder, sourceId: record.sourceId, steamAppId: metadata?.steamAppId });
+        const result = existing ? { gameId: existing.id } : await this.addToLibrary(event, record, metadata?.steamAppId);
         record.scope = this.scope(result.gameId); record.phase = 'installation-required'; this.write(record);
         const configured = await this.configure(event, { gameId: String(result.gameId) });
+        await this.offerOldFiles(record, result.replaced);
         return { ...configured, state: store.getState(), snapshot: store.loadActiveSnapshot() };
     }
     // Removes an unfinished (failed, interrupted or stopped) download and the files Sail kept for it.
@@ -237,7 +244,7 @@ class LinuxDownloads {
     // Continues a paused download from its saved request, including one paused before Sail closed.
     async resume(event, id) {
         this.initialize(); const record = this.records.get(id);
-        if (!record || record.phase !== 'paused' || this.operations.has(id) || !this.resumable(record)) throw Error('This download can’t be resumed. Remove it and start the download again.');
+        if (!record || !this.continuable(record)) throw Error('This download can’t be resumed. Remove it and start the download again.');
         this.authorize(event); this.sameScope(record);
         const { request } = record;
         return this.run(event, { ...request, links: request.links || [], id: record.id, gameName: record.gameName, sourceId: record.sourceId });
@@ -270,6 +277,7 @@ class LinuxDownloads {
         // Manual Manage Game configuration may finish a download too. An
         // installer can never become a gameplay target through that route.
         const details = this.getStore().localExecutionSetup(gameId).details;
+        if (details.steamAppId && !details.executablePath) return; // played through Steam, which has its own copy
         const name = path.basename(details.executablePath || '');
         if (!name || discovery.INSTALLER.test(name)) throw Error('Finish the downloaded game’s installation in Manage Game before playing.');
         if (record.phase === 'ready') return;
@@ -288,10 +296,70 @@ class LinuxDownloads {
             return result.path;
         } finally { await work.setStop(null); }
     }
+    // A connection that breaks off is picked up again where it stopped, a few times in a row without any progress.
+    async transferWithRetries(request, { partial, stopped, startOver, waiting }) {
+        const { transfer, brokeOff } = require('./linuxDownloadTransfer');
+        const size = () => { try { return partial() ? fs.statSync(path.join(request.directory, partial())).size : 0; } catch (_) { return 0; } };
+        for (let attempt = 0, reached = size(); ; attempt++) {
+            try { return await transfer({ ...request, partial: partial() }); }
+            catch (error) {
+                if (error.startOver) startOver();
+                if (stopped() || !brokeOff(error)) throw error;
+                if (size() > reached) { attempt = 0; reached = size(); }
+                if (attempt >= this.retryDelays.length) throw error;
+                const delay = this.retryDelays[attempt];
+                waiting(Math.max(1, Math.round(delay / 1000)));
+                const abort = new AbortController(); await request.work.setStop(() => abort.abort());
+                try { await new Promise(resolve => { const timer = setTimeout(resolve, delay); abort.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); }); }
+                finally { await request.work.setStop(null); }
+                if (abort.signal.aborted) throw Error('Cancelled');
+                await request.work.checkpoint();
+            }
+        }
+    }
+    // What an earlier try unpacked, maybe only partly. The archives themselves are kept.
+    removeUnpacked(folder) {
+        const visit = (at, depth) => {
+            for (const entry of fs.readdirSync(at, { withFileTypes: true })) {
+                if (!entry.isDirectory() || depth === 0 && entry.name === 'archives') continue;
+                const place = path.join(at, entry.name);
+                if (/^unpacked-\d+$/.test(entry.name)) fs.rmSync(place, { recursive: true, force: true });
+                else if (depth < 8) visit(place, depth + 1);
+            }
+        };
+        visit(folder, 0);
+    }
+    // A finished download joins the library: as the game that is already there without files on this PC, as a new
+    // version of one Sail installed, or as a new entry.
+    async addToLibrary(event, record, steamAppId) {
+        const store = this.getStore(), name = record.gameName;
+        const sameGame = store.uninstalledGameNamed(name, steamAppId);
+        if (sameGame) return store.attachDownloadedFolder(sameGame, record.folder);
+        const installed = store.installedDownloadNamed?.(name, steamAppId);
+        if (installed && installed.folder !== record.folder) {
+            const decision = await this.dialog.showMessageBox({ type: 'question', message: `"${installed.name}" is already installed. Is this download a new version of it?`,
+                detail: `An update keeps its play time, saves, mods list and settings, and starts the new files:\n${record.folder}\n\nThe old files stay in:\n${installed.folder}`,
+                buttons: ['Update the game', 'Add a second copy'], defaultId: 0, cancelId: 1 });
+            this.sameScope(record); this.authorize(event);
+            if (decision.response === 0) return { ...store.attachDownloadedFolder(installed.gameId, record.folder), replaced: installed.folder };
+        }
+        return store.registerDownloadedGameProposal({ gameName: name, folderPath: record.folder, sourceId: record.sourceId, steamAppId });
+    }
+    // Asked only once the new version is set up, and never the default: some games save next to their program.
+    async offerOldFiles(record, folder) {
+        try {
+            if (!folder || record.phase !== 'ready' || typeof this.trash !== 'function' || !fs.existsSync(folder)
+                || folder === record.folder || native.withinRoot(record.folder, folder) || native.withinRoot(folder, record.folder)) return;
+            const decision = await this.dialog.showMessageBox({ type: 'question', message: `The new version of "${record.gameName}" is set up. Move the old files to the trash?`,
+                detail: `${folder}\n\nMods, and saves the game keeps next to its program, go with them. Keep the folder until you know the new version has your save.`,
+                buttons: ['Keep the old files', 'Move to trash'], defaultId: 0, cancelId: 0 });
+            if (decision.response === 1) await this.trash(folder);
+        } catch (error) { console.warn('The old game files were kept:', error.message); }
+    }
     async run(event, options, imports = null) {
         this.initialize();
         const previous = this.records.get(options.id);
-        if (this.operations.has(options.id) || previous && (previous.phase !== 'paused' || imports)) throw Error('Start a new download to retry. Previously saved files were kept.');
+        if (this.operations.has(options.id) || previous && (imports || !this.continuable(previous))) throw Error('Start a new download to retry. Previously saved files were kept.');
         const initialScope = this.scope(), wc = event.sender;
         if (previous && (!isDeepStrictEqual(previous.scope, initialScope) || previous.gameName !== options.gameName)) throw Error('Resume this download from the library it was started in.');
         if (options.rootReference && this.getStore().resolveDeviceRootCapability(options.rootReference).details.rootPath !== options.installDir) throw Error('The selected download root changed.');
@@ -323,8 +391,9 @@ class LinuxDownloads {
             }
             this.write(record); this.operations.set(options.id, record); this.activeDownloads.set(options.id, controller);
             await this.registry.attachControl(continuation, controller, 'downloading');
-            const incoming = path.join(folder, 'archives'); if (!previous) fs.mkdirSync(incoming, { mode: 0o700 });
-            const files = [];
+            const incoming = path.join(folder, 'archives'); fs.mkdirSync(incoming, { recursive: true, mode: 0o700 });
+            if (previous) this.removeUnpacked(folder);
+            const files = [], torrentFolders = [];
             if (imports) {
                 await this.work.run(continuation, { type: 'archive-import', state: 'downloading' }, async work => {
                     const abort = new AbortController(); await work.setStop(() => abort.abort());
@@ -343,10 +412,21 @@ class LinuxDownloads {
                 // Per link: how many files it resolved to, which are finished, and the one being written.
                 // A resume skips finished files and continues the partial one.
                 const parts = record.parts || (record.parts = {});
-                const stored = name => { const file = path.join(incoming, name); if (path.basename(name) !== name || !fs.existsSync(file)) throw Error('A finished download part is missing. Start the download again.'); return file; };
+                // Before unpacking, a file without an ending gets the one its contents call for.
+                const find = name => typeof name === 'string' && path.basename(name) === name && ['', '.zip', '.rar', '.7z'].map(ending => path.join(incoming, name + ending)).find(file => fs.existsSync(file)) || '';
+                const stored = name => { const file = find(name); if (!file) throw Error('A finished download part is missing. Start the download again.'); return file; };
                 for (let index = 0; index < links.length; index++) {
                     const part = parts[index];
-                    if (part && part.done.length === part.count) { files.push(...part.names.map(stored)); continue; }
+                    // A torrent has its own folder next to the archives; aria2 continues what is in it.
+                    const torrentName = `torrent-${index + 1}`, torrentFolder = path.join(folder, torrentName);
+                    // A finished file that is gone is downloaded again.
+                    if (part) part.done = part.done.filter(file => part.torrent ? fs.existsSync(torrentFolder) : !!find(part.names[file]));
+                    if (part && part.done.length === part.count) {
+                        if (!part.torrent) files.push(...part.names.map(stored));
+                        else if (fs.existsSync(torrentFolder)) torrentFolders.push(torrentFolder);
+                        else throw Error('A finished download part is missing. Start the download again.');
+                        continue;
+                    }
                     record.pausable = true;
                     progress({ state: 'downloading', label: `Downloading part ${index + 1}/${links.length}…`, part: index + 1, partCount: links.length });
                     const resolved = await this.work.run(continuation, { type: 'linux-link-resolution', state: 'resolving' }, async work => {
@@ -357,10 +437,13 @@ class LinuxDownloads {
                             const files = await this.resolveDirect(links[index].url, { sourceId: options.sourceId, name: links[index].name || options.gameName, referer: options.referer || '',
                                 skipDebrid: options.skipDebrid === true, signal: abort.signal, onProgress: label => progress({ state: 'downloading', label: String(label || '').slice(0, 200), part: index + 1, partCount: links.length }) });
                             abort.signal.throwIfAborted(); await work.checkpoint();
-                            return require('./linuxDownloadResolution').normalizeManagedFiles(files);
+                            return require('./linuxDownloadResolution').normalizeManagedFiles(files, { torrents: !!this.torrentPool() });
                         } finally { await work.setStop(null); }
                     });
-                    const state = parts[index] && parts[index].count === resolved.length ? parts[index] : (parts[index] = { count: resolved.length, done: [], names: [], partial: null });
+                    const torrent = resolved.length === 1 && resolved[0].torrent || null;
+                    if (!torrent && resolved.some(file => file.torrent)) throw Error('This link leads to several torrents. Choose one of them.');
+                    const state = parts[index] && parts[index].count === resolved.length && !!parts[index].torrent === !!torrent ? parts[index]
+                        : (parts[index] = { count: resolved.length, done: [], names: [], partial: null, ...(torrent ? { torrent: true } : {}) });
                     for (let file = 0; file < resolved.length; file++) {
                         if (state.done.includes(file)) { files.push(stored(state.names[file])); continue; }
                         const report = data => {
@@ -368,12 +451,21 @@ class LinuxDownloads {
                             if (Number.isSafeInteger(data.total) && data.total > 0 && (state.sizes || (state.sizes = {}))[file] !== data.total) { state.sizes[file] = data.total; this.write(record); }
                             progress({ state: 'downloading', label: `Downloading part ${index + 1}/${links.length}…`, part: index + 1, partCount: links.length, file: file + 1, fileCount: resolved.length, ...data });
                         };
+                        if (torrent) {
+                            await this.work.run(continuation, { type: 'linux-torrent', state: 'downloading' }, work => torrents.transfer({ pool: this.torrentPool(), source: torrent,
+                                headers: resolved[file].headers, directory: torrentFolder, work, progress: report }));
+                            state.names[file] = torrentName; state.done.push(file); this.write(record); torrentFolders.push(torrentFolder);
+                            continue;
+                        }
                         const partial = state.partial && state.partial.file === file ? state.partial.name : '';
                         record.pausable = !resolved[file].assisted;
                         const target = await this.work.run(continuation, { type: 'linux-transfer', state: 'downloading' }, work => resolved[file].assisted
                             ? this.browserTransfer(resolved[file], incoming, work, report)
-                            : require('./linuxDownloadTransfer').transfer({ url: resolved[file].url, headers: resolved[file].headers, fallback: resolved[file].name, directory: incoming, maxSpeed: options.maxSpeed, work, progress: report,
-                                partial, onTarget: name => { state.partial = { file, name }; this.write(record); } }));
+                            : this.transferWithRetries({ url: resolved[file].url, headers: resolved[file].headers, fallback: resolved[file].name, directory: incoming, maxSpeed: options.maxSpeed, work, progress: report,
+                                partial, expected: state.sizes?.[file] || 0, onTarget: name => { state.partial = { file, name }; this.write(record); } }, {
+                                partial: () => state.partial?.file === file ? state.partial.name : '', stopped: () => controller.paused || controller.cancelled,
+                                startOver: () => { if (state.partial?.file === file) fs.rmSync(path.join(incoming, state.partial.name), { force: true }); state.partial = null; this.write(record); },
+                                waiting: seconds => progress({ state: 'downloading', label: `The connection broke off. Trying again in ${seconds} s…`, part: index + 1, partCount: links.length }) }));
                         record.pausable = true;
                         state.names[file] = path.basename(target); state.done.push(file); state.partial = null; this.write(record);
                         files.push(target);
@@ -385,6 +477,11 @@ class LinuxDownloads {
                 if (kind && !/\.(?:(?:zip|rar|7z)(?:\.001)?|r\d{2}|z\d{2}|\d{3})$/i.test(file)) { const target = file + '.' + kind; if (!fs.existsSync(target)) { fs.renameSync(file, target); files[index] = target; } }
             }
             const primaries = files.filter(file => !/\.part(?!0*1\.)\d+\.rar$|\.(?:r\d{2}|z\d{2}|(?!001$)\d{3})$/i.test(file)).filter(file => discovery.archiveKind(file));
+            // A torrent often is the finished game or its setup already. Only one with nothing to start in it is unpacked.
+            for (const directory of torrentFolders) {
+                const found = discovery.scan([directory], this.getManager() || {});
+                if (!found.games.length && !found.installers.length) primaries.push(...found.archives);
+            }
             if (options.autoExtract !== false && primaries.length) {
                 record.phase = 'extracting'; this.write(record); progress({ state: 'processing', label: 'Extracting game files…' });
                 await this.work.run(continuation, { type: 'linux-extraction', state: 'post_processing' }, async work => {
@@ -405,12 +502,17 @@ class LinuxDownloads {
             this.sameScope(record); this.authorize(event);
             let result = { gameId: 'launcher-device', state: null, snapshot: null, location: this.getStore().createLauncherDirectoryCapability(record.folder) };
             if (options.autoAdd !== false) {
-                result = this.getStore().registerDownloadedGameProposal({ gameName: options.gameName, folderPath: record.folder, sourceId: options.sourceId, steamAppId: metadata?.steamAppId });
+                result = await this.addToLibrary(event, record, metadata?.steamAppId);
                 record.scope = this.scope(result.gameId); record.phase = 'installation-required'; this.write(record);
+                record.silentInstall = options.autoInstall !== false; record.skipExtras = options.skipRedist !== false;
                 if (options.autoInstall !== false && !record.skipSetup) {
-                    try { await this.configure(event, { gameId: result.gameId, includePrerequisites: options.skipRedist === false }); }
+                    try {
+                        await this.configure(event, { gameId: result.gameId, includePrerequisites: options.skipRedist === false, automatic: true, installedBytes: options.installedBytes });
+                        if (record.repackTarget && record.phase === 'installing') await this.followRepack(event, record, options.installedBytes, progress);
+                    }
                     catch (error) { record.error = safeError(error); this.write(record); }
                 }
+                await this.offerOldFiles(record, result.replaced); delete result.replaced;
                 result.state = this.getStore().getState(); result.snapshot = this.getStore().loadActiveSnapshot();
             }
             send('download-complete', { id: options.id, gameName: options.gameName, usable: true, ...result,
@@ -460,29 +562,91 @@ class LinuxDownloads {
         const decision = await this.dialog.showMessageBox({ type: 'question', message: 'Choose Proton or Wine for this downloaded game', buttons: [...ready.map(item => item.label), 'Cancel'], defaultId: ready.length, cancelId: ready.length });
         return ready[decision.response] ? manager.runtime(ready[decision.response].id) : null;
     }
-    async configure(event, { gameId, runtimeId = '', includePrerequisites = true, afterInstallation = false }) {
+    // How the silent install of a repack ended; '' without one.
+    repackPhase(record) {
+        if (!record.repackTarget) return '';
+        const job = this.getManager()?.installations.status(record.scope);
+        return job && job.id === record.installationId ? job.phase : 'interrupted';
+    }
+    // The half-installed game goes, the download stays. After a failure the next try shows the setup's own window.
+    dropRepack(record, failed) {
+        const target = record.repackTarget;
+        if (target && path.dirname(target) === record.folder && /^_game(?:-\d+)?$/.test(path.basename(target))) fs.rmSync(target, { recursive: true, force: true });
+        record.repackTarget = ''; if (failed) record.repackFailed = true; this.write(record);
+    }
+    repackError(reason) { return Error(`Sail could not install this repack by itself: ${String(reason).replace(/\.$/, '')}. Use Finish downloaded game setup in Manage Game to run its setup window.`); }
+    // The setup's session is closed a moment after the setup itself.
+    async repackIdle(record) {
+        for (let tries = 0; ; tries++) {
+            try { return this.getManager().installations.assertIdle(record.scope); }
+            catch (error) { if (tries >= 120) throw error; await new Promise(resolve => setTimeout(resolve, 250)); }
+        }
+    }
+    // Shows how far the silent install is, then checks the game and saves its launch setup.
+    async followRepack(event, record, expectedBytes, progress, attempt = 1) {
+        const expected = Number(expectedBytes) > 0 ? Number(expectedBytes) : 0, size = bytes => require('../ui/downloadSizeLogic').formatBytes(bytes);
+        const show = (phase, percent, label, done = 0, total = 0) => progress({ state: 'installing', phase, label, phaseBytes: done, phaseTotal: total, ...(percent === null ? {} : { percent }) });
+        show('unpack', null, 'Unpacking the game…');
+        const started = Date.now();
+        while (RUNNING.has(this.repackPhase(record))) {
+            await new Promise(resolve => setTimeout(resolve, this.repackPoll));
+            const bytes = await repacks.unpackedBytes(record.repackTarget).catch(() => 0);
+            if (bytes > 0) show('unpack', repacks.share(bytes, expected), expected ? `Unpacking the game… ${size(bytes)} of about ${size(expected)}` : `Unpacking the game… ${size(bytes)} written`, bytes, expected);
+        }
+        const phase = this.repackPhase(record);
+        if (phase !== 'completed') {
+            const reason = this.getManager()?.installations.status(record.scope)?.error || 'its setup stopped early';
+            // Under some Proton versions the setup now and then crashes in its memory test, seconds after it starts and
+            // before it unpacks anything. A new start is all it needs.
+            if (phase === 'failed' && attempt < this.repackTries && Date.now() - started < 60000) {
+                this.dropRepack(record, false); await this.repackIdle(record);
+                record.phase = 'installation-required'; this.write(record);
+                await this.configure(event, { gameId: record.scope.gameId, includePrerequisites: false, automatic: true, installedBytes: expectedBytes });
+                if (record.repackTarget && record.phase === 'installing') return this.followRepack(event, record, expectedBytes, progress, attempt + 1);
+            }
+            this.dropRepack(record, phase === 'failed'); record.phase = 'installation-required'; this.write(record);
+            throw phase === 'failed' ? this.repackError(reason) : Error('Installation stopped. The downloaded files were kept.');
+        }
+        await this.repackIdle(record);
+        await this.configure(event, { gameId: record.scope.gameId, includePrerequisites: false, automatic: true,
+            onCheck: state => { if (state.total) show('check', repacks.share(state.doneBytes, state.totalBytes), `Checking the game files… ${state.done} of ${state.total}`, state.doneBytes, state.totalBytes); } });
+    }
+    // automatic, installedBytes and onCheck come from this file only, never from the page.
+    async configure(event, { gameId, runtimeId = '', includePrerequisites = true, afterInstallation = false, automatic = false, installedBytes = 0, onCheck }) {
         const record = this.forGame(gameId); if (!record) throw Error('This game has no retained Sail download.');
         if (this.reviews.has(record.id)) throw Error('This download is already being reviewed.');
         if (this.operations.has(record.id) && record.skipSetup) return { canceled: true };
+        // A repack that is still being followed is finished right there.
+        if (!automatic && record.repackTarget && this.operations.has(record.id)) return { canceled: true };
         if (!this.operations.has(record.id)) record.skipSetup = false;
         this.reviews.add(record.id);
         try {
             this.sameScope(record); this.validateFolder(record);
             const manager = this.getManager(); manager?.installations.assertIdle(record.scope);
-            const roots = [record.folder];
+            let installed = '';
+            const installedIn = record.repackTarget || '', repackPhase = this.repackPhase(record);
+            if (repackPhase === 'completed') {
+                try { installed = await repacks.check(installedIn, record.gameName, onCheck); }
+                catch (error) { this.dropRepack(record, true); record.phase = 'installation-required'; throw this.repackError(error.message); }
+            } else if (installedIn) this.dropRepack(record, repackPhase === 'failed');
+            const roots = [installed ? installedIn : record.folder];
             const prefixes = manager ? ['prefixes', 'wine-prefixes'].map(folder => path.join(manager.root, folder, scopeKey(record.scope), 'drive_c')).filter(folder => fs.existsSync(folder)) : [];
             roots.push(...prefixes);
             const found = discovery.scan(roots, { ...(manager || {}), prefixRoots: prefixes });
+            // A setup that crashed leaves its helper programs in the Windows temp folder. They are never the game.
+            for (const kind of ['games', 'installers']) found[kind] = found[kind].filter(item => !/\/drive_c\/users\/[^/]+\/(?:AppData\/Local\/)?Temp\//i.test(item.executable.realPath));
             if (afterInstallation && !found.games.length) throw Error('Installation finished, but no playable executable was detected. Use Finish downloaded game setup to select it. Archives and installed files were kept.');
             const candidates = found.games.length ? found.games : found.installers;
-            const candidate = await this.choose(candidates, found.games.length ? 'Choose the game executable' : 'Choose the Windows setup executable', roots);
+            const candidate = installed && candidates.find(item => item.executable.realPath === installed) || await this.choose(candidates, found.games.length ? 'Choose the game executable' : 'Choose the Windows setup executable', roots);
             if (!candidate) return { canceled: true };
             const isInstaller = discovery.INSTALLER.test(path.basename(candidate.executable.realPath));
             if (isInstaller && candidate.backend !== 'proton-umu') throw Error('Choose a Windows setup executable.');
             const runtime = candidate.backend === 'proton-umu' ? await this.runtime(runtimeId || this.getStore().localExecutionSetup(gameId).details.linuxRuntime?.runtimeId) : null;
             if (candidate.backend === 'proton-umu' && !runtime) return { canceled: true };
+            const silent = isInstaller && record.silentInstall !== false && record.repackFailed !== true
+                && require('./proton/wine').runtimeBackend(runtime) === 'proton-umu' && repacks.isRepackSetup(candidate.executable.realPath);
             const steps = isInstaller ? [installer(candidate.executable.realPath, { expected: candidate.executable, fixtureRoot: manager.fixtureRoot })] : [];
-            if (runtime && includePrerequisites) {
+            if (runtime && includePrerequisites && !silent) {
                 // Games often put their executable in Binaries/Win64 and their
                 // redists alongside the game root. Check those ancestors too.
                 let folder = candidate.cwd.realPath;
@@ -496,7 +660,11 @@ class LinuxDownloads {
             }
             if (steps.length > 16) throw Error('Too many bundled prerequisites. Install a smaller set from Manage Game.');
             if (runtime && steps.length) manager.assertLaunchReady(require('./proton/wine').runtimeBackend(runtime));
-            const decision = await this.dialog.showMessageBox({ type: 'question', message: isInstaller ? 'Install this downloaded game?' : 'Save this downloaded game’s launch setup?',
+            if (silent && Number(installedBytes) > 0) {
+                const disk = fs.statfsSync(record.folder);
+                if (disk.bavail * disk.bsize < Number(installedBytes)) throw Error('There is not enough free space to install this game. Free some space, then finish its setup in Manage Game.');
+            }
+            const decision = installed || silent && automatic ? { response: 0 } : await this.dialog.showMessageBox({ type: 'question', message: isInstaller ? 'Install this downloaded game?' : 'Save this downloaded game’s launch setup?',
                 buttons: [isInstaller ? 'Run installation' : steps.length ? 'Save setup and install prerequisites' : 'Save launch setup', 'Cancel'], defaultId: 1, cancelId: 1,
                 detail: `Executable: ${candidate.executable.realPath}\nWorking folder: ${candidate.cwd.realPath}${runtime ? '\nCompatibility: ' + runtime.label : ''}${steps.length ? '\n\nInstallers:\n' + steps.map(step => step.label + '\n' + step.executable.realPath).join('\n\n') : ''}\n\n${isInstaller ? 'Use the installer’s normal interface. Keep its default C: destination inside this game’s Windows environment. Setup and bundled prerequisites do not count as gameplay. ' : ''}These programs can access files as your user. Approve files you trust. Existing archives and saves are kept.` });
             if (decision.response !== 0) return { canceled: true };
@@ -506,6 +674,10 @@ class LinuxDownloads {
             const saved = this.getStore().localExecutionSetup(gameId).details;
             const capability = this.getStore().createExecutionCapability(gameId, { executablePath: candidate.executable.realPath,
                 workingDirectory: candidate.cwd.realPath, argv: isInstaller ? [] : saved.argv || [], ...(runtime ? { linuxRuntime: { backend: require('./proton/wine').runtimeBackend(runtime), runtimeId: runtime.id, dllOverrides: isInstaller ? '' : saved.linuxRuntime?.dllOverrides || '' } } : {}) });
+            if (silent) {
+                record.repackTarget = repacks.createTarget(record.folder);
+                steps[0] = repack(candidate.executable.realPath, { expected: candidate.executable, fixtureRoot: manager.fixtureRoot, target: record.repackTarget, skipExtras: record.skipExtras !== false });
+            }
             if (steps.length) {
                 // The selected setup PE anchors installation authority; Play is
                 // gated until an installed game replaces this local permission.
@@ -514,7 +686,9 @@ class LinuxDownloads {
                 const job = manager.installations.start({ ...execution, steps }); record.installationId = job.id; record.phase = 'installing';
                 record.installationType = isInstaller ? 'game' : 'prerequisites'; record.approvedGame = isInstaller ? null : candidate.executable;
             } else { record.phase = 'ready'; record.installationId = ''; }
+            if (installed) record.repackTarget = '';
             record.error = ''; this.write(record);
+            if (installed) await repacks.cleanSource(record.folder, installedIn).catch(error => console.warn('The leftover setup files were kept:', error.message));
             const result = { canceled: false, ...this.status(gameId), state: this.getStore().getState(), snapshot: this.getStore().loadActiveSnapshot() };
             this.emit('linux-download-state', result); return result;
         } finally { this.reviews.delete(record.id); }

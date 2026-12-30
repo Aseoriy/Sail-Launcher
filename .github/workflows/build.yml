@@ -49,6 +49,14 @@ jobs:
         run: node --check main.js
       - name: Install the rpm packaging tool
         run: sudo apt-get update && sudo apt-get install -y rpm
+      - name: Build the torrent engine
+        run: |
+          sudo apt-get install -y libssl-dev zlib1g-dev pkg-config
+          mkdir -p "$RUNNER_TEMP/aria2" && cd "$RUNNER_TEMP/aria2"
+          curl -fsSLO https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz
+          curl -fsSLO https://github.com/c-ares/c-ares/releases/download/v1.34.9/c-ares-1.34.9.tar.gz
+          cd "$GITHUB_WORKSPACE" && npm run build:aria2 -- "$RUNNER_TEMP/aria2"
+          native/linux/x64/aria2c --version | head -1
       - run: npm run build:linux:all
       - name: Native helper glibc requirement
         run: objdump -T native/linux/x64/sail-native | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1

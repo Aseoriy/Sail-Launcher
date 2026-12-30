@@ -9,7 +9,7 @@ function storageLocations({ userData, protonRoot, downloadRoots = [] }) {
     const roots = [...new Set(downloadRoots.filter(Boolean).map(item => path.resolve(item)))];
     return [
         { key: 'games', label: 'Downloaded games', description: 'Games Sail downloaded and unpacked, in your download folder.', paths: roots },
-        { key: 'prefixes', label: 'Windows environments', description: 'One Proton or Wine environment per Windows game, with its settings and often its saves. Remove a game to remove its environment.',
+        { key: 'prefixes', label: 'Windows environments', description: 'One Proton or Wine environment per Windows game, with its settings and often its saves. Removing a game from the library keeps its environment, so its saves are still there when you add it again.',
             paths: [path.join(protonRoot, 'prefixes'), path.join(protonRoot, 'wine-prefixes')] },
         { key: 'runtimes', label: 'Proton and Wine downloaded by Sail', description: 'Manage these in Settings → Compatibility. Proton from Steam is not counted.',
             paths: [path.join(protonRoot, 'managed'), path.join(protonRoot, 'downloads')] },

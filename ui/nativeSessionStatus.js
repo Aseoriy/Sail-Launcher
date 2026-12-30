@@ -31,6 +31,7 @@ function sessionStatus(session, pending = false) {
 // A game Sail started through Steam: Sail only watches for it, Steam runs it.
 function steamStatus(item, now = Date.now()) {
     if (!item) return { label: '', detail: '' };
+    if (item.phase === 'stopping') return { label: 'Stopping…', detail: 'Steam was already starting the game. Sail closes it as soon as it opens.' };
     if (item.phase !== 'running') return { label: 'Starting in Steam…',
         detail: 'Steam may update the game or prepare its shaders first. Playtime starts when the game opens.' };
     const seconds = Math.max(0, Math.floor((now - (Number(item.startedAt) || now)) / 1000));

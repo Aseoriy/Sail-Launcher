@@ -5,6 +5,10 @@ mainI18n.install({ dialog, Menu });
 const { createPlatformSupport, createSupportedIpcRegistrar, unsupportedError } = require('./runtime/platformSupport');
 const nativeContext = require('./runtime/native/context').initializeNativeContext(app);
 const platformSupport = createPlatformSupport({ mode: nativeContext.mode, packaged: app.isPackaged && process.env.SAIL_ALLOW_MULTI_INSTANCE !== '1' });
+const { createLauncherLog, recordMainProcess, recordRenderer } = require('./runtime/launcherLog');
+const launcherLog = createLauncherLog({ directory: require('path').join(app.getPath('userData'), 'logs') });
+recordMainProcess(launcherLog, { app });
+launcherLog.write('INFO', 'main', `Sail ${app.getVersion()} started`);
 // On Linux, Electron waits for the file manager to close before shell.openPath resolves; hand the path to xdg-open and move on.
 if (process.platform === 'linux') {
     shell.openPath = target => new Promise(resolve => {
@@ -52,7 +56,10 @@ const { batchCommand, startProgram, startElevated, raisePriority, gpuName } = re
 const { findSteamRoot, prepareSteamRoot, resolveInstalledSteamApp } = require('./achievements/achievementDiscovery');
 prepareSteamRoot();
 const { discoverSteamLibraries, steamAppInstallFolder } = require('./runtime/steamDiscovery');
-const { readSteamLibraryRows } = require('./runtime/windowsSteamLibraries');
+const { readSteamLibraryRows, steamLibraryHasApp } = require('./runtime/windowsSteamLibraries');
+const { nextProgram, whenClosed } = require('./runtime/gameHandover');
+const { ensureSteamOpen, isSteamInstall } = require('./runtime/windowsSteamClient');
+const { epicUninstallLink, readEpicLibraryRows } = require('./runtime/windowsEpicLibrary');
 const { createFullscreenGameYield } = require('./runtime/fullscreenGameYield');
 const { IMPORT_SOURCES, createImportScanRegistry } = require('./runtime/gameImportScans');
 const { createLinuxGameShortcut } = require('./runtime/linuxDesktopShortcut');
@@ -61,12 +68,16 @@ const { registerAutostartIpc } = require('./runtime/linuxAutostart');
 const { registerLinuxProtocolIpc, DESKTOP_ID } = require('./runtime/linuxProtocol');
 const { registerLocalDesktopIpc } = require('./runtime/localDesktop');
 const { registerImageLinkIpc } = require('./runtime/imageLinks');
+const { createSteamGridDb, registerCoverSearchIpc } = require('./runtime/steamGridDb');
+const { registerProblemReportIpc } = require('./runtime/problemReport');
+const { SAIL_SUPABASE_URL, SAIL_SUPABASE_PUBLISHABLE_KEY } = require('./accounts/accountService');
 const launcherUpdate = require('./runtime/launcherUpdate');
 const { RecoveryJournal } = require('./runtime/recoveryJournal');
 const { ActivityMonitor } = require('./runtime/activityMonitor');
 const { createControllerActivity } = require('./runtime/controllerActivity');
 const { DownloadJobDirectoryRegistry } = require('./runtime/downloadJobCleanup');
 const { registerDownloadCancellationIpc } = require('./runtime/downloadIpc');
+const linuxTorrents = require('./runtime/linuxTorrentTransfer');
 const { Aria2DaemonPool, ARIA2_EXE_SHA256, ARIA2_ZIP_SHA256, runDownload: runAria2RpcDownload } = require('./runtime/aria2Rpc');
 const { DownloadQueueStore } = require('./runtime/downloadQueueStore');
 const { checkArchivesBeforeExtract, ensureFreeSpace, freeBytes } = require('./runtime/downloadPreflight');
@@ -142,6 +153,9 @@ const { createOnboardingState } = require('./runtime/onboardingState');
 const DownloadSourceLogic = require('./ui/downloadSourceLogic');
 const DownloadSizeLogic = require('./ui/downloadSizeLogic');
 const { DebridRetryLinkStore, debridRetryRequestKey } = require('./runtime/debridRetryLinks');
+const { isSailHubFileUrl } = require('./security/navigationPolicy');
+const { limitWebPermissions } = require('./runtime/webPermissions');
+app.on('session-created', created => limitWebPermissions(created, false));
 const ARCHIVE_EXTRACT_WORKER = path.join(__dirname, 'runtime', 'archiveExtractWorker.js');
 const DOWNLOAD_PREPARATION_WORKER = path.join(__dirname, 'runtime', 'downloadPreparationWorker.js');
 const { createAuthorizedIpcRegistrar, createTrustedFrameAuthorizer } = require('./security/ipcAuthorization');
@@ -151,6 +165,7 @@ const { createExecutionPhaseAuthority } = require('./security/executionPhaseAuth
 const { LegacyCloudReferenceStore } = require('./security/legacyCloudReferences');
 const { registerLaunchStatusIpc } = require('./security/launchStatusIpc');
 const { createRemoteDataService, registerRemoteDataIpc } = require('./security/remoteData');
+const { checkTorrentHealth } = require('./runtime/torrentHealth');
 const { canonicalPortableBytes } = require('./sync/portableArtifactV3');
 const {
     SOURCES_PARTITION,
@@ -168,16 +183,12 @@ if (args.includes('--sail-ui-probe')) {
     app.commandLine.appendSwitch('use-gl', 'angle');
     app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 }
-// NVIDIA's Linux driver takes 20 to 25 ms for each small program the graphics card needs to draw something new, and
-// they are not kept between starts: the first visits to pages stood still for up to 0.15 s. Pages are drawn by the
-// processor there instead, on its own threads; the graphics card still moves and blends them.
-if (process.platform === 'linux' && fs.existsSync('/proc/driver/nvidia/version')) app.commandLine.appendSwitch('disable-gpu-rasterization');
 // Chosen before the app is ready; see runtime/passwordStore.js for why a desktop Chromium does not know needs it.
 { const passwordStore = require('./runtime/passwordStore').choosePasswordStore({ desktop: process.env.XDG_CURRENT_DESKTOP, argv: args }); if (passwordStore) app.commandLine.appendSwitch('password-store', passwordStore); }
 const desktopActivation = require('./runtime/desktopActivation').createDesktopActivation({
     initialArguments: args, getWindow: () => mainWindow,
     // Opening Sail while it is still saving to close (the window is hidden then) cancels the close.
-    onShow: () => exitCoordinator.abandon() || windowLeave.cancel()
+    onShow: () => { cancelDeferredQuit(); return exitCoordinator.abandon() || windowLeave.cancel(); }
 });
 
 const protocolActivation = require('./runtime/protocolActivation').createProtocolActivation({
@@ -219,6 +230,20 @@ let trayAvailable = false;
 let exitWhenClosedSetting = false;
 let devToolsEnabled = false;
 const windowLeave = require('./runtime/windowLeave').createWindowLeave();
+// Files downloading in a browser window of Sail stop when Sail closes. Ask first.
+const browserFileDownloads = require('./runtime/browserFileDownloads').createBrowserFileDownloads({
+    emit: (channel, data) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, data); },
+    setProgress: value => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setProgressBar(value); }
+});
+let browserFilesMayStop = false;
+function keepOpenForBrowserFiles() {
+    if (browserFilesMayStop || !browserFileDownloads.size) return false;
+    const choice = dialog.showMessageBoxSync(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, { type: 'question',
+        message: browserFileDownloads.size === 1 ? 'A file is still downloading.' : `${browserFileDownloads.size} files are still downloading.`,
+        detail: 'Closing Sail stops the download, and it has to start over.', buttons: ['Keep Sail open', 'Close Sail'], defaultId: 0, cancelId: 0 });
+    browserFilesMayStop = choice === 1;
+    return !browserFilesMayStop;
+}
 const exitCoordinator = require('./runtime/exitCoordinator').createExitCoordinator({
     // Saving before exit includes uploading the library to the cloud, which can take well over 5 seconds on an
     // ordinary connection; that cancelled every close. Allow 30 seconds. The page shows its closing screen for a
@@ -271,7 +296,7 @@ async function steamAppInstalledHere(appId) {
     if (process.platform === 'linux') {
         try { return !!await steamAppInstallFolder(appId); } catch (_) { return false; }
     }
-    return isLocallyInstalledSteamAppId(appId);
+    return isLocallyInstalledSteamAppId(appId) || steamLibraryHasApp(findSteamRoot(), appId);
 }
 
 function isLocallyInstalledSteamAppId(appId) {
@@ -337,6 +362,35 @@ function finishRuntimeSession(payload) {
     return event;
 }
 
+// Session id -> the game's program and whether it belongs to a store, for the sessions started since Sail opened.
+const sessionPrograms = new Map();
+const sessionsChangingProgram = new Set();
+
+/** Ends a play session whose program closed, unless another program of the same game goes on with it. */
+async function endOrFollowSession(session, end) {
+    const program = sessionPrograms.get(session.sessionId);
+    if (!program) { finishRuntimeSession(end); return; }
+    if (sessionsChangingProgram.has(session.sessionId)) return;
+    sessionsChangingProgram.add(session.sessionId);
+    const active = () => Object.values(runtimeRecovery.snapshot().activeSessions || {}).some(item => item.sessionId === session.sessionId);
+    let next = null;
+    try {
+        next = await nextProgram({ ...program, startedAt: session.startedAt, closedAt: end.endedAt, homeDirectory: os.homedir() },
+            { processes: getRunningProcessSnapshot, stopped: () => !active() });
+    } catch (error) { console.warn('Looking for the rest of the game failed:', error.message); }
+    finally { sessionsChangingProgram.delete(session.sessionId); }
+    if (!active()) { sessionPrograms.delete(session.sessionId); return; }
+    if (next) {
+        program.programSince = Date.now();
+        whenClosed(next.pid, () => { if (active()) endOrFollowSession(session, { ...end, endedAt: Date.now(), reason: 'process-exited' }); });
+        runtimeProcessMisses.delete(session.sessionId);
+        runtimeRecovery.touchSession({ gameId: session.gameId, libraryKey: session.libraryKey, sessionId: session.sessionId, observedAt: Date.now(), ...next });
+        return;
+    }
+    sessionPrograms.delete(session.sessionId);
+    finishRuntimeSession(end);
+}
+
 async function monitorRuntimeSessions() {
     if (process.platform === 'linux' || !runtimeRecovery || runtimeMonitorBusy) return;
     runtimeMonitorBusy = true;
@@ -350,6 +404,7 @@ async function monitorRuntimeSessions() {
         const running = await getRunningProcessSnapshot();
         const now = Date.now();
         for (const session of sessions) {
+            if (sessionsChangingProgram.has(session.sessionId)) continue;
             const expectedName = String(session.exeName || '').toLowerCase();
             const detectedByName = expectedName && running.names.has(expectedName);
             const detectedByPid = session.pid && running.pids.has(Number(session.pid))
@@ -367,11 +422,12 @@ async function monitorRuntimeSessions() {
             if (!staleRecoveredSession && (!launchGraceExpired || misses < 3)) continue;
             if (staleRecoveredSession && misses < 3) continue;
             runtimeProcessMisses.delete(session.sessionId);
-            finishRuntimeSession({
+            endOrFollowSession(session, {
                 gameId: session.gameId,
                 libraryKey: session.libraryKey,
                 sessionId: session.sessionId,
-                endedAt: session.recovered ? session.lastHeartbeatAt : now,
+                // Noticed a few checks late, so the time it was last seen counts.
+                endedAt: session.recovered || sessionPrograms.get(session.sessionId)?.programSince ? session.lastHeartbeatAt : now,
                 reason: session.recovered ? 'launcher-recovered-session' : 'process-exited'
             });
         }
@@ -396,6 +452,15 @@ function postExitWorkStillRunning(snapshot, { ignoreRetries = false, staleAfterM
             && !(ignoreRetries && operation.retrying)
             && !(staleAfterMs && Number(job.updatedAt) > 0 && now - Number(job.updatedAt) > staleAfterMs)
     ));
+}
+
+// Opening Sail again while it waits for a game or download to end means it should stay.
+function cancelDeferredQuit() {
+    if (!deferredQuitRequested || isQuitting) return;
+    deferredQuitRequested = false;
+    relaunchAfterSave = false;
+    clearTimeout(deferredQuitTimer);
+    deferredQuitTimer = null;
 }
 
 function evaluateDeferredQuit() {
@@ -463,6 +528,7 @@ function refuseNativeQuitWhileActive(sessions) {
 function deferQuitForRuntimeWork() {
     // isQuitting means the runtime wait already finished (or hit its deadline).
     // before-quit and repeated Close/Restart must advance that same decision.
+    if (!isQuitting && keepOpenForBrowserFiles()) return true;
     if (isQuitting || !runtimeRecovery) return false;
     const nativeSessions = Object.values(runtimeRecovery.snapshot().activeSessions || {});
     if (refuseNativeQuitWhileActive(nativeSessions)) return true;
@@ -507,6 +573,11 @@ function requestApplicationQuit() {
 }
 
 let currentInstallerMute = true;
+// The running installer reads this file, so the setting also works in the middle of an install.
+ipcMain.on('set-installer-low-priority', (e, on) => {
+    try { fs.writeFileSync(path.join(app.getPath('userData'), '.installer_low_priority'), on ? '1' : '0'); }
+    catch (error) { console.error('Installer priority setting could not be saved:', error.message); }
+});
 ipcMain.on('toggle-installer-mute', (e, state) => {
     currentInstallerMute = !!state;
     try { require('fs').writeFileSync(require('path').join(app.getPath('userData'), '.installer_mute'), state ? '1' : '0'); } catch(e) {}
@@ -935,6 +1006,7 @@ function createWindow() {
             ...(platformSupport.isolated ? { spellcheck: false } : {}) }
     });
     mainWindow = win;
+    recordRenderer(launcherLog, win.webContents);
     desktopActivation.resetRenderer();
     protocolActivation.resetRenderer();
     win.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
@@ -1147,6 +1219,7 @@ function createWindow() {
                 item.cancel();
             } else {
                 item.setSavePath(result.filePath);
+                browserFileDownloads.track(item, path.basename(result.filePath));
                 item.resume();
             }
         });
@@ -1651,14 +1724,15 @@ function matchingRuntimeGame(item, gameId, libraryKey) {
     return item && item.gameId === gameId && (!libraryKey || item.libraryKey === libraryKey);
 }
 
-function removeSailManagedGameFiles(store, gameId, executablePath) {
+function removeSailManagedGameFiles(store, gameId, executablePath, installRoot = '') {
     const scope = store.authorityScope(gameId);
     const legacyAlias = store.legacyStorageAlias(gameId);
     const [safeName, legacyName = null] = scopedArtifactStems(scope, legacyAlias && legacyAlias.stem || '');
     let removed = 0;
     let failed = 0;
-    if (executablePath) {
-        const backupDir = path.dirname(path.dirname(executablePath));
+    const places = executablePath ? require('./runtime/gameBackups').backupPlaces({ program: executablePath, installRoot }) : null;
+    // A game whose program was changed to another copy can also have backups next to the installed folder.
+    for (const backupDir of new Set([places?.backupDir, places?.older?.backupDir, installRoot && path.dirname(installRoot)].filter(Boolean))) {
         if (fs.existsSync(backupDir)) {
             let filenames = [];
             try { filenames = fs.readdirSync(backupDir); } catch (_) { failed += 1; }
@@ -1733,6 +1807,20 @@ async function removeLinuxGameEnvironment(gameId, scope, removeSailData) {
     return { warning: warnings.join(' ') };
 }
 
+// Where a game is on this PC, for the Edit window to show. The page never keeps it: a library can go to other PCs.
+ipcMain.handle('game-local-locations', async (_event, payload) => {
+    const input = exactGateAPayload(payload, ['gameId'], 'Game locations');
+    const store = gateAProfileStore();
+    const { details } = store.localExecutionSetup(input.gameId);
+    const save = store.capabilityStore.latest('filesystem', store.authorityScope(input.gameId), item => item.state === 'active' && item.details && item.details.kind === 'save');
+    let program = String(details.executablePath || '');
+    if (!program && details.steamAppId && process.platform === 'linux') {
+        try { program = String(await steamAppInstallFolder(String(details.steamAppId)) || ''); } catch (_) {}
+    }
+    const { savedRom, romTemplate } = require('./security/launchArguments');
+    return { program, rom: savedRom(details.argv), romArgs: romTemplate(details.argv), save: String(save && save.details.rootPath || '') };
+});
+
 // Game page stats strip: size on disk. Main picks the folder from the library itself (the Sail
 // install folder for downloaded games, otherwise the executable's folder); the page only names the game.
 const installSizeCache = new Map();
@@ -1798,7 +1886,8 @@ ipcMain.handle('uninstall-downloaded-game', async (_event, payload) => {
             protonManager?.installations?.assertIdle({ profileId: scope.profileId, libraryId: scope.libraryId, gameId: String(input.gameId) });
         }
 
-        let executablePath = '';
+        // Which program it has now; it can be another copy of the game, which stays, or be gone already.
+        let executablePath = String(store.localExecutionSetup(input.gameId).details.executablePath || '');
         const authority = store.authorityStatus(input.gameId);
         if (authority.execution && authority.execution.state === 'active') {
             try {
@@ -1808,10 +1897,7 @@ ipcMain.handle('uninstall-downloaded-game', async (_event, payload) => {
                     expectedRevision: authority.execution.revision,
                     operation: 'reveal'
                 });
-                executablePath = execution.details.executablePath || '';
-                if (executablePath && !strictChildPath(install.details.rootPath, executablePath)) {
-                    throw new Error('The approved game executable is no longer inside the Sail-installed folder.');
-                }
+                executablePath = execution.details.executablePath || executablePath;
                 if (executablePath) {
                     const running = await getRunningProcessSnapshot();
                     if (running.names.has(path.basename(executablePath).toLowerCase())) {
@@ -1819,7 +1905,7 @@ ipcMain.handle('uninstall-downloaded-game', async (_event, payload) => {
                     }
                 }
             } catch (error) {
-                if (/no longer inside|close the game/i.test(String(error && error.message || ''))) throw error;
+                if (/close the game/i.test(String(error && error.message || ''))) throw error;
             }
         }
 
@@ -1847,9 +1933,9 @@ ipcMain.handle('uninstall-downloaded-game', async (_event, payload) => {
             ? runtimeRecovery.purgeGame({ gameId: input.gameId, libraryKey })
             : { completedSessions: 0, postExitJobs: 0 };
         const managed = input.removeSailData
-            ? removeSailManagedGameFiles(store, input.gameId, executablePath)
+            ? removeSailManagedGameFiles(store, input.gameId, executablePath, install.details.rootPath)
             : { removed: 0, warning: '' };
-        const profileResult = store.removeGameFromActiveLibrary(input.gameId, { keepSailData: input.keepSailData });
+        const profileResult = store.removeGameFromActiveLibrary(input.gameId, { keepSailData: input.keepSailData, keepIdentity: !input.removeSailData });
         const cloud = input.removeSailData
             ? await removeSailCloudGameArtifacts(input.gameId)
             : { removed: 0, warning: '' };
@@ -1870,27 +1956,40 @@ ipcMain.handle('uninstall-downloaded-game', async (_event, payload) => {
     }
 });
 
+// Steam and Epic remove their own games: Sail only opens their uninstall, and deletes nothing itself.
+ipcMain.handle('uninstall-store-game', async (_event, payload) => {
+    const input = exactGateAPayload(payload, ['gameId'], 'Store game uninstall');
+    const game = gateAProfileStore().activeGameMetadata(input.gameId);
+    let link = '';
+    if (game.source === 'sail-download') link = '';
+    else if (game.platform === 'steam' && /^[1-9]\d{0,9}$/.test(String(game.steamAppId || ''))) {
+        if (await steamAppInstalledHere(String(game.steamAppId))) link = `steam://uninstall/${game.steamAppId}`;
+    } else if (game.platform === 'epic' && process.platform === 'win32') link = await epicUninstallLink(game.epicId);
+    if (!link) return { opened: false };
+    await shell.openExternal(link);
+    return { opened: true };
+});
+
 ipcMain.handle('check-backup-running', () => activeBackupProcess !== null);
 
 function resolveGameBackupLayout(payload, operation) {
     const input = exactGateAPayload(payload, ['gameId', 'capabilityId', 'expectedRevision'], `Game backup ${operation}`);
     const store = gateAProfileStore();
-    const resolved = store.resolveExecutionCapability({
-        capabilityId: input.capabilityId,
-        expectedRevision: input.expectedRevision,
-        gameId: input.gameId,
-        operation
-    });
-    const exePath = resolved.details.executablePath;
+    const approved = store.authorityStatus(input.gameId).execution;
+    if (approved.state !== 'active' || approved.capabilityId !== input.capabilityId || approved.revision !== input.expectedRevision) {
+        throw new Error('This game’s local setup changed. Open its settings again.');
+    }
+    // The saved place, not the file: backups are needed most when the game's files are gone.
+    const exePath = String(store.localExecutionSetup(input.gameId).details.executablePath || '');
     if (!exePath) throw new Error('This game does not have a locally approved executable backup root.');
-    const gameDir = path.dirname(exePath);
-    const backupDir = path.dirname(gameDir);
+    const install = store.capabilityStore.latest('filesystem', store.authorityScope(input.gameId), item => item.state === 'active' && item.details && item.details.kind === 'game-install');
+    const { gameDir, backupDir, older } = require('./runtime/gameBackups').backupPlaces({ program: exePath, installRoot: install && install.details.rootPath || '' });
     const legacyAlias = store.legacyStorageAlias(input.gameId);
     const [safeName, legacyName = null] = scopedArtifactStems(
         store.authorityScope(input.gameId),
         legacyAlias && legacyAlias.stem || ''
     );
-    return { input, store, exePath, gameDir, backupDir, safeName, legacyName };
+    return { input, store, exePath, gameDir, backupDir, older, safeName, legacyName };
 }
 
 function spawnBoundArchive(action, sourcePath, destinationPath) {
@@ -1911,71 +2010,72 @@ function expandBoundArchive(zipPath, destinationPath) {
         return require('./runtime/linuxArchiveRestore').restoreChangedEntries(zipPath, destinationPath, _7z.getConfig().binaryPath)
             .then(() => true, error => { console.error('Backup restore failed:', error && error.message || error); return false; });
     }
-    return new Promise(resolve => {
-        let child;
-        try { child = spawnBoundArchive('expand', zipPath, destinationPath); } catch (_) { return resolve(false); }
-        child.on('error', () => resolve(false));
-        child.on('close', code => resolve(code === 0));
-    });
+    return require('./runtime/windowsArchiveRestore').restoreArchive(zipPath, destinationPath, _7z.getConfig().binaryPath)
+        .then(() => true, error => { console.error('Backup restore failed:', error && error.message || error); return false; });
 }
 
 ipcMain.handle('check-backup', (e, payload) => {
     if (activeBackupProcess !== null) return [];
     try {
-        const { input, store, backupDir, safeName, legacyName } = resolveGameBackupLayout(payload, 'backup-list');
+        const { input, store, backupDir: newestPlace, older, safeName, legacyName } = resolveGameBackupLayout(payload, 'backup-list');
         const stems = [safeName, legacyName].filter(Boolean);
 
-        if (!fs.existsSync(backupDir)) return [];
-
         const backups = [];
-        const seen = new Set();
-        for (const f of fs.readdirSync(backupDir)) {
-            const stem = stems.find(candidate => f.startsWith(`${candidate}_backup_`) && f.endsWith('.zip'));
-            if (!stem || seen.has(f)) continue;
-            try {
-                const backupPath = path.join(backupDir, f);
-                const stat = fs.lstatSync(backupPath);
-                if (!stat.isFile() || stat.isSymbolicLink()) continue;
-                const prefix = `${stem}_backup_`;
-                let dateStr = f.slice(prefix.length, -4);
-                let parsedDate = null;
-                if (dateStr.length === 19) {
-                    parsedDate = require('./runtime/saveVersionTime').localSaveVersionTime(dateStr);
-                }
-                const capability = store.createBackupFileCapability(input.gameId, backupPath);
-                backups.push({ filename: f, date: parsedDate || dateStr, capabilityId: capability.capabilityId, revision: capability.revision });
-                seen.add(f);
-            } catch (_) {}
+        for (const backupDir of [newestPlace, older && older.backupDir].filter(place => place && fs.existsSync(place))) {
+            const seen = new Set();
+            for (const f of fs.readdirSync(backupDir)) {
+                const stem = stems.find(candidate => f.startsWith(`${candidate}_backup_`) && f.endsWith('.zip'));
+                if (!stem || seen.has(f)) continue;
+                try {
+                    const backupPath = path.join(backupDir, f);
+                    const stat = fs.lstatSync(backupPath);
+                    if (!stat.isFile() || stat.isSymbolicLink()) continue;
+                    const prefix = `${stem}_backup_`;
+                    let dateStr = f.slice(prefix.length, -4);
+                    let parsedDate = null;
+                    if (dateStr.length === 19) {
+                        parsedDate = require('./runtime/saveVersionTime').localSaveVersionTime(dateStr);
+                    }
+                    const capability = store.createBackupFileCapability(input.gameId, backupPath);
+                    backups.push({ filename: f, date: parsedDate || dateStr, capabilityId: capability.capabilityId, revision: capability.revision });
+                    seen.add(f);
+                } catch (_) {}
+            }
+            for (const stem of stems) {
+                const filename = `${stem} backup.zip`;
+                const oldZipPath = path.join(backupDir, filename);
+                if (!fs.existsSync(oldZipPath) || seen.has(filename)) continue;
+                try {
+                    const stat = fs.lstatSync(oldZipPath);
+                    if (!stat.isFile() || stat.isSymbolicLink()) continue;
+                    const capability = store.createBackupFileCapability(input.gameId, oldZipPath);
+                    backups.push({ filename, date: 'Legacy Backup', capabilityId: capability.capabilityId, revision: capability.revision });
+                    seen.add(filename);
+                } catch (_) {}
+            }
         }
-        backups.sort((a, b) => b.filename.localeCompare(a.filename)); // newest first
-
-        for (const stem of stems) {
-            const filename = `${stem} backup.zip`;
-            const oldZipPath = path.join(backupDir, filename);
-            if (!fs.existsSync(oldZipPath) || seen.has(filename)) continue;
-            try {
-                const stat = fs.lstatSync(oldZipPath);
-                if (!stat.isFile() || stat.isSymbolicLink()) continue;
-                const capability = store.createBackupFileCapability(input.gameId, oldZipPath);
-                backups.push({ filename, date: 'Legacy Backup', capabilityId: capability.capabilityId, revision: capability.revision });
-                seen.add(filename);
-            } catch (_) {}
-        }
-
-        return backups;
+        const undated = backup => backup.date === 'Legacy Backup' ? 1 : 0;
+        return backups.sort((a, b) => undated(a) - undated(b) || b.filename.localeCompare(a.filename)); // newest first
     } catch (err) { return []; }
 });
 
 ipcMain.handle('backup-game', async (e, payload) => {
     const { gameDir, backupDir, safeName } = resolveGameBackupLayout(payload, 'backup-create');
+    if (activeBackupProcess !== null) return { success: false, error: 'Another game is being backed up. Try again when it is done.' };
+    require('./runtime/gameBackups').assertOneGameFolder(gameDir);
+    if (!fs.existsSync(gameDir)) return { success: false, error: 'The game’s folder is not there.' };
     return new Promise((resolve) => {
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
         backingUpZipPath = path.join(backupDir, `${safeName}_backup_${timestamp}.zip`);
 
         if (fs.existsSync(backingUpZipPath)) fs.unlinkSync(backingUpZipPath);
-        activeBackupProcess = spawnBoundArchive('compress', gameDir, backingUpZipPath);
+        const zipPath = backingUpZipPath;
+        activeBackupProcess = spawnBoundArchive('compress', gameDir, zipPath);
+        activeBackupProcess.on('error', error => { activeBackupProcess = null; resolve({ success: false, error: error.message }); });
         activeBackupProcess.on('close', (code) => {
             activeBackupProcess = null;
+            // Half a zip (a full drive, a file that can't be read) must not be listed as a backup.
+            if (code !== 0) { try { fs.unlinkSync(zipPath); } catch (_) { /* never written */ } }
 
             if (code === 0) {
                 try {
@@ -2014,7 +2114,7 @@ ipcMain.handle('restore-backup', async (e, payload) => {
         'gameId', 'capabilityId', 'expectedRevision',
         'backupCapabilityId', 'backupExpectedRevision'
     ], 'Game backup restore');
-    const { store, gameDir } = resolveGameBackupLayout({
+    const { store, gameDir, older } = resolveGameBackupLayout({
         gameId: input.gameId,
         capabilityId: input.capabilityId,
         expectedRevision: input.expectedRevision
@@ -2027,14 +2127,21 @@ ipcMain.handle('restore-backup', async (e, payload) => {
     });
     const zipPath = backup.details.targetPath;
     if (!fs.existsSync(zipPath)) return false;
-    return expandBoundArchive(zipPath, gameDir);
+    // A zip made before 6.6.0 holds only the folder the program is in.
+    const target = older && path.dirname(zipPath) === older.backupDir ? older.gameDir : gameDir;
+    require('./runtime/gameBackups').assertOneGameFolder(target, undefined, 'restored');
+    fs.mkdirSync(target, { recursive: true });
+    return expandBoundArchive(zipPath, target);
 });
 
 ipcMain.handle('open-backup-folder', (e, payload) => {
     try {
-        const { backupDir } = resolveGameBackupLayout(payload, 'backup-open');
-        if (fs.existsSync(backupDir)) {
-            shell.openPath(backupDir);
+        const { backupDir, older, safeName, legacyName } = resolveGameBackupLayout(payload, 'backup-open');
+        const places = [backupDir, older && older.backupDir].filter(place => place && fs.existsSync(place));
+        const holds = place => fs.readdirSync(place).some(name => name.endsWith('.zip') && [safeName, legacyName].some(stem => stem && name.startsWith(stem)));
+        const place = places.find(holds) || places[0];
+        if (place) {
+            shell.openPath(place);
             return true;
         }
     } catch (err) { }
@@ -2072,6 +2179,31 @@ function localSaveVersionLayout(gameId) {
     return { store, cleanName, legacyName, root, savesDir, legacySavesDir };
 }
 
+// A save folder that was deleted is made again where it was, so a backup can go back into it.
+function recreateSaveFolder(store, gameId) {
+    const folder = store.capabilityStore.saveFolderPath(store.authorityScope(gameId));
+    if (folder && !fs.existsSync(folder)) fs.mkdirSync(folder, { recursive: true });
+}
+
+// After a restore the save folder is exactly the chosen version. Files it does not have go to a folder of Sail's, or
+// the game would mix two saves (a slot made later, a newer backup of its own).
+async function setAsideFilesNotInSave(store, gameId, zipPath, saveFolder) {
+    try {
+        const backups = require('./runtime/gameBackups');
+        const names = await require('./runtime/linuxArchiveRestore').archiveFileNames(zipPath, _7z.getConfig().binaryPath);
+        const aside = path.join(path.dirname(localSaveVersionLayout(gameId).savesDir), 'Replaced');
+        const install = store.capabilityStore.latest('filesystem', store.authorityScope(gameId), item => item.state === 'active' && item.details && item.details.kind === 'game-install');
+        const hidden = process.platform === 'win32' ? await backups.hiddenFiles(fs.realpathSync(saveFolder)) : [];
+        const moved = backups.setAsideOtherFiles(fs.realpathSync(saveFolder), names, path.join(aside, new Date().toISOString().replace(/[:.]/g, '-')), {
+            hidden, keep: [String(store.localExecutionSetup(gameId).details.executablePath || ''), install && install.details.rootPath || ''] });
+        if (moved) backups.pruneSetAside(aside);
+        return moved;
+    } catch (error) {
+        console.warn('Files that are not part of the restored save were left in place:', error && error.message || error);
+        return 0;
+    }
+}
+
 ipcMain.handle('zip-save-to-drive', async (e, payload) => {
     const input = exactGateAPayload(payload, ['gameId', 'capabilityId', 'expectedRevision', 'maxVersions'], 'Local save backup');
     const { store, cleanName, savesDir } = localSaveVersionLayout(input.gameId);
@@ -2087,9 +2219,13 @@ ipcMain.handle('zip-save-to-drive', async (e, payload) => {
         try {
             if (!fs.existsSync(savesDir)) fs.mkdirSync(savesDir, { recursive: true });
 
-            const timestamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
-            const zipName = `${cleanName}_save_${timestamp}.zip`;
-            const zipPath = path.join(savesDir, zipName);
+            // Two backups within one second must not share a name, or the second would replace the first.
+            let at = Date.now(), zipName, zipPath;
+            do {
+                zipName = `${cleanName}_save_${new Date(at).toISOString().replace(/[:.]/g, '-').substring(0, 19)}.zip`;
+                zipPath = path.join(savesDir, zipName);
+                at += 1000;
+            } while (fs.existsSync(zipPath));
             const partialPrefix = `.${cleanName}_save_`;
             for (const fileName of fs.readdirSync(savesDir)) {
                 if (!fileName.startsWith(partialPrefix) || !fileName.endsWith('.partial.zip')) continue;
@@ -2136,14 +2272,10 @@ ipcMain.handle('zip-save-to-drive', async (e, payload) => {
 
 ipcMain.handle('list-save-versions', (e, payload) => {
     try {
-        const input = exactGateAPayload(payload, ['gameId', 'capabilityId', 'expectedRevision'], 'Local save backup list');
+        const input = exactGateAPayload(payload, ['gameId'], 'Local save backup list');
+        // By game, not by save folder: these backups are Sail's own, and are needed most when that folder is gone.
         const { store, cleanName, legacyName, savesDir, legacySavesDir } = localSaveVersionLayout(input.gameId);
-        store.resolveFilesystemCapability({
-            gameId: input.gameId,
-            capabilityId: input.capabilityId,
-            expectedRevision: input.expectedRevision,
-            operation: 'backup-read'
-        });
+        store.activeGameMetadata(input.gameId);
         const locations = [{ stem: cleanName, directory: savesDir }];
         if (legacyName && legacySavesDir) locations.push({ stem: legacyName, directory: legacySavesDir });
         const versions = [];
@@ -2179,6 +2311,7 @@ ipcMain.handle('restore-save-version', async (e, payload) => {
         'backupCapabilityId', 'backupExpectedRevision'
     ], 'Local save backup restore');
     const store = gateAProfileStore();
+    recreateSaveFolder(store, input.gameId);
     const destination = store.resolveFilesystemCapability({
         gameId: input.gameId,
         capabilityId: input.destinationCapabilityId,
@@ -2194,19 +2327,16 @@ ipcMain.handle('restore-save-version', async (e, payload) => {
     const zipPath = backup.details.targetPath;
     const localSavePath = destination.details.rootPath;
     if (!zipPath || !fs.existsSync(zipPath)) return false;
-    return expandBoundArchive(zipPath, localSavePath);
+    if (!await expandBoundArchive(zipPath, localSavePath)) return false;
+    await setAsideFilesNotInSave(store, input.gameId, zipPath, localSavePath);
+    return true;
 });
 
 ipcMain.handle('open-save-versions-folder', (e, payload) => {
     try {
-        const input = exactGateAPayload(payload, ['gameId', 'capabilityId', 'expectedRevision'], 'Local save backup folder');
+        const input = exactGateAPayload(payload, ['gameId'], 'Local save backup folder');
         const { store, root, savesDir, legacySavesDir } = localSaveVersionLayout(input.gameId);
-        store.resolveFilesystemCapability({
-            gameId: input.gameId,
-            capabilityId: input.capabilityId,
-            expectedRevision: input.expectedRevision,
-            operation: 'backup-read'
-        });
+        store.activeGameMetadata(input.gameId);
         const existing = [savesDir, legacySavesDir].filter(directory => directory && fs.existsSync(directory));
         if (existing.length > 1 && fs.existsSync(root)) { shell.openPath(root); return true; }
         if (existing.length === 1) { shell.openPath(existing[0]); return true; }
@@ -2347,24 +2477,28 @@ function safeRemoteFolder(value) {
     return text;
 }
 
-const legacyCloudReferences = new LegacyCloudReferenceStore(() => gateAProfileStore());
+const legacyCloudReferences = new LegacyCloudReferenceStore(() => gateAProfileStore(), {
+    saveNames: new (require('./security/cloudSaveNames').CloudSaveNames)(path.join(app.getPath('userData'), 'runtime', 'cloud-save-names.json')),
+    launcherNames: new (require('./security/launcherCopyNames').LauncherCopyNames)(path.join(app.getPath('userData'), 'runtime', 'cloud-profile-names.json'))
+});
 
 function newestApprovedMtime(rootPath) {
     let newest = 0;
     let visited = 0;
+    let files = 0;
     const visit = (targetPath, depth) => {
         if (depth > 20 || ++visited > 100000) return;
         let stat;
         try { stat = fs.lstatSync(targetPath); } catch (_) { return; }
         if (stat.isSymbolicLink()) return;
         newest = Math.max(newest, stat.mtimeMs || 0);
-        if (!stat.isDirectory()) return;
+        if (!stat.isDirectory()) { files += 1; return; }
         let names;
         try { names = fs.readdirSync(targetPath); } catch (_) { return; }
         for (const name of names) visit(path.join(targetPath, name), depth + 1);
     };
     visit(rootPath, 0);
-    return newest;
+    return files ? newest : 0; // a folder without files holds no save, however new it is
 }
 
 ipcMain.handle('authority-filesystem-newest-mtime', async (e, payload) => {
@@ -2372,6 +2506,10 @@ ipcMain.handle('authority-filesystem-newest-mtime', async (e, payload) => {
         'gameId', 'capabilityId', 'expectedRevision', 'kind'
     ], 'Local filesystem timestamp');
     if (!['save', 'config'].includes(input.kind)) throw new Error('Unsupported local data kind.');
+    if (input.kind === 'save') {
+        const store = gateAProfileStore(), folder = store.capabilityStore.saveFolderPath(store.authorityScope(input.gameId));
+        if (folder && !fs.existsSync(folder)) return 0; // deleted: there is no save on this PC
+    }
     const resolved = gateAProfileStore().resolveFilesystemCapability({
         gameId: input.gameId,
         capabilityId: input.capabilityId,
@@ -2418,6 +2556,7 @@ ipcMain.handle('cloud-upload-save', async (e, payload) => {
             else if (provider === 'onedrive') await cloudSync.oneDrive.uploadFile(input.customCreds, artifactScope.gameName, resolved.details.targetPath, input.maxVersions, artifactScope.subFolder);
             else if (provider === 'dropbox') await cloudSync.dropbox.uploadFile(input.customCreds, artifactScope.gameName, resolved.details.targetPath, input.maxVersions, artifactScope.subFolder);
             else if (provider === 'mediafire') await cloudSync.mediaFire.uploadFile(artifactScope.gameName, resolved.details.targetPath);
+            legacyCloudReferences.useLauncherName(artifactScope);
         } finally {
             try { fs.unlinkSync(resolved.details.targetPath); } catch (_) {}
         }
@@ -2436,12 +2575,28 @@ ipcMain.handle('cloud-list-versions', async (e, payload) => {
         if (!['google', 'onedrive', 'dropbox', 'mediafire'].includes(provider)) return { success: false, error: 'Unknown provider' };
         const scope = legacyCloudReferences.scope(input);
         await hydratePortableCloudToken(provider, input.customCreds);
-        let versions = [];
-        if (provider === 'google') versions = await cloudSync.googleDrive.listFiles(input.customCreds, scope.gameName, scope.subFolder);
-        else if (provider === 'onedrive') versions = await cloudSync.oneDrive.listFiles(input.customCreds, scope.gameName, scope.subFolder);
-        else if (provider === 'dropbox') versions = await cloudSync.dropbox.listFiles(input.customCreds, scope.gameName, scope.subFolder);
-        else if (provider === 'mediafire') versions = await cloudSync.mediaFire.listFiles(scope.gameName);
+        const service = { google: cloudSync.googleDrive, onedrive: cloudSync.oneDrive, dropbox: cloudSync.dropbox }[provider];
+        const versions = await legacyCloudReferences.listVersions(scope, (gameName, subFolder) => service
+            ? service.listFiles(input.customCreds, gameName, subFolder) : cloudSync.mediaFire.listFiles(gameName), { byPrefix: !!service });
         return { success: true, versions: legacyCloudReferences.issue(scope, provider, versions) };
+    } catch(err) {
+        return { success: false, error: err.message };
+    }
+});
+
+// Covers in full quality on a linked drive. For a Sail account see account-cloud-covers in accounts/ipc.js.
+ipcMain.handle('cloud-covers', async (e, payload) => {
+    try {
+        const input = exactGateAPayload(payload, ['provider', 'action', 'key', 'bytes', 'customCreds'], 'Cover sync');
+        const service = { google: cloudSync.googleDrive, onedrive: cloudSync.oneDrive, dropbox: cloudSync.dropbox, mediafire: cloudSync.mediaFire }[String(input.provider || '')];
+        if (!service) return { success: false, error: 'Unknown provider' };
+        await hydratePortableCloudToken(input.provider, input.customCreds);
+        const covers = require('./accounts/fullCovers').createDriveCovers({ service, customCreds: input.customCreds,
+            folder: path.join(app.getPath('userData'), require('./runtime/imageLinks').IMAGE_FOLDER) });
+        if (input.action === 'list') return { success: true, data: await covers.list() };
+        if (input.action === 'download') return { success: true, data: await covers.download(input.key) };
+        if (input.action === 'upload' && ArrayBuffer.isView(input.bytes)) return { success: true, data: await covers.upload(input.key, input.bytes) };
+        throw new Error('That cover request is not known.');
     } catch(err) {
         return { success: false, error: err.message };
     }
@@ -2477,6 +2632,8 @@ ipcMain.handle('cloud-download-save', async (e, payload) => {
         else if (provider === 'onedrive') await cloudSync.oneDrive.downloadFile(input.customCreds, remote.fileId, resolved.details.targetPath);
         else if (provider === 'dropbox') await cloudSync.dropbox.downloadFile(input.customCreds, remote.fileId, resolved.details.targetPath);
         else if (provider === 'mediafire') await cloudSync.mediaFire.downloadFile(remote.fileId, resolved.details.targetPath);
+        // Picked for this profile, so it keeps syncing with that file.
+        if (remote.copyName) legacyCloudReferences.useLauncherName(remote, remote.copyName);
         const transfer = input.gameId === 'launcher-portable'
             ? store.createLauncherTransferCapability(resolved.details.targetPath, 'transfer-read')
             : store.createTransferCapability(input.gameId, resolved.details.targetPath, 'transfer-read');
@@ -2487,39 +2644,13 @@ ipcMain.handle('cloud-download-save', async (e, payload) => {
 });
 
 function createCloudZipWithPowerShell(localSavePath, zipPath) {
-    return new Promise((resolve) => {
-        const env = {
-            ...process.env,
-            SAIL_LAUNCHER_CLOUD_SAVE_SOURCE: localSavePath,
-            SAIL_LAUNCHER_CLOUD_SAVE_DESTINATION: zipPath
-        };
-        const command = [
-            "$ErrorActionPreference = 'Stop'",
-            "$source = [Environment]::GetEnvironmentVariable('SAIL_LAUNCHER_CLOUD_SAVE_SOURCE')",
-            "$destination = [Environment]::GetEnvironmentVariable('SAIL_LAUNCHER_CLOUD_SAVE_DESTINATION')",
-            '$sourceItem = Get-Item -LiteralPath $source -Force',
-            '$entries = @($(if ($sourceItem.PSIsContainer) { Get-ChildItem -LiteralPath $source -Force } else { $sourceItem }))',
-            'if ($entries.Count -eq 0) { exit 0 }',
-            'Compress-Archive -LiteralPath $entries.FullName -DestinationPath $destination -Force'
-        ].join('; ');
-        let settled = false;
-        const finish = success => {
-            if (settled) return;
-            settled = true;
-            resolve(!!success && fs.existsSync(zipPath));
-        };
+    return new Promise(resolve => {
+        const finish = success => resolve(success && fs.existsSync(zipPath));
         try {
-            const child = spawn('powershell.exe', [
-                '-NoProfile',
-                '-NonInteractive',
-                '-Command',
-                command
-            ], { windowsHide: true, env });
+            const child = spawnBoundArchive('compress', localSavePath, zipPath);
             child.on('error', () => finish(false));
             child.on('close', code => finish(code === 0));
-        } catch (_) {
-            finish(false);
-        }
+        } catch (_) { finish(false); }
     });
 }
 
@@ -2539,6 +2670,7 @@ ipcMain.handle('cloud-zip-folder', async (e, payload) => {
         const localSavePath = resolved.details.rootPath;
         const zipPath = gateATransferPath('.zip');
         if (!localSavePath || !fs.existsSync(localSavePath)) return { success: false };
+        if (!newestApprovedMtime(localSavePath)) return { success: false, empty: true, error: 'This folder has no files, so there is nothing to upload.' };
         fs.mkdirSync(path.dirname(zipPath), { recursive: true });
         if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
 
@@ -2585,6 +2717,7 @@ ipcMain.handle('cloud-extract-zip', async (e, payload) => {
         ], 'Cloud archive extraction');
         if (!['save', 'config'].includes(input.kind)) throw new Error('Unsupported local data kind.');
         const store = gateAProfileStore();
+        if (input.kind === 'save') recreateSaveFolder(store, input.gameId);
         const archive = store.resolveTransferCapability({
             capabilityId: input.transferCapabilityId,
             expectedRevision: input.transferExpectedRevision,
@@ -2608,7 +2741,10 @@ ipcMain.handle('cloud-extract-zip', async (e, payload) => {
         }
         fs.mkdirSync(extractionPath, { recursive: true });
         try {
-            await _7z.unpack(zipPath, extractionPath);
+            if (process.platform === 'win32') await require('./runtime/windowsArchiveRestore').restoreArchive(zipPath, extractionPath, _7z.getConfig().binaryPath);
+            else await _7z.unpack(zipPath, extractionPath);
+            if (input.kind === 'save' && !destinationIsFile) await setAsideFilesNotInSave(store, input.gameId, zipPath, extractionPath);
+            accountServices?.cloudArchiveApplied?.(input.transferCapabilityId);
             return { success: true };
         } finally {
             try { fs.unlinkSync(zipPath); } catch (_) {}
@@ -2660,7 +2796,12 @@ ipcMain.on('window-leave-finished', (_event, token) => {
 });
 
 ipcMain.on('exit-sync-failed', (_event, id, message) => {
-    exitCoordinator.fail(id, typeof message === 'string' ? message : undefined);
+    if (!exitCoordinator.isPending(id)) return;
+    // Without a way out, a PC whose disk is full or locked could only end Sail in the task manager.
+    const leave = dialog.showMessageBoxSync({ type: 'warning', title: 'Sail Launcher', message: 'Your latest changes could not be saved.',
+        detail: typeof message === 'string' ? message.slice(0, 600) : '', buttons: ['Keep Sail open', 'Close without saving'], defaultId: 0, cancelId: 0, noLink: true });
+    if (leave === 1) exitCoordinator.succeed(id);
+    else exitCoordinator.fail(id, typeof message === 'string' ? message : undefined);
 });
 ipcMain.on('exit-sync-completed', (_event, id) => {
     exitCoordinator.succeed(id);
@@ -2699,6 +2840,8 @@ ipcMain.on('move-to-display-fullscreen', (e, displayId) => {
 
 registerLocalDesktopIpc({ ipcMain, dialog, shell, BrowserWindow });
 registerImageLinkIpc({ ipcMain, net, app });
+registerProblemReportIpc({ ipcMain, app, log: launcherLog, fetch: (url, options) => net.fetch(url, options),
+    endpoint: `${SAIL_SUPABASE_URL}/functions/v1/report-problem`, publishableKey: SAIL_SUPABASE_PUBLISHABLE_KEY });
 
 // --- Plugin Manager IPC Handlers ---
 // Archives the person just chose in the file picker may be unpacked even though they live outside Sail's folders.
@@ -2746,7 +2889,7 @@ ipcMain.handle('extract-rar', async (e, { rarPath, destPath }) => {
         if (!fs.existsSync(destPath)) {
             fs.mkdirSync(destPath, { recursive: true });
         }
-        const extractor = await unrar.createExtractorFromFile({ filepath: rarPath, targetPath: destPath });
+        const extractor = await require('./runtime/rarNames').openSafely(unrar, rarPath, destPath);
         const extracted = extractor.extract({});
         for (const file of extracted.files) { } // Exhaust iterator to extract
         return true;
@@ -2986,10 +3129,12 @@ ipcMain.handle('kill-game-process', (e, payload) => {
     });
     const target = resolved.details.playDetectionPath || resolved.details.executablePath;
     if (!target) return false;
-    const imageName = path.basename(target);
-    if (!/^[^<>:"/\\|?*\u0000-\u001f]{1,255}\.exe$/i.test(imageName)) return false;
-    execFile('taskkill.exe', ['/F', '/T', '/IM', imageName], { windowsHide: true }, () => {});
-    return true;
+    // The game may have gone on with another of its programs than the one Sail started.
+    const session = runtimeRecovery && Object.values(runtimeRecovery.snapshot().activeSessions || {}).find(item => item.gameId === String(input.gameId) && sessionPrograms.has(item.sessionId));
+    const imageNames = [...new Set([path.basename(target), session && session.exeName].filter(Boolean).map(name => name.toLowerCase()))]
+        .filter(name => /^[^<>:"/\\|?*\u0000-\u001f]{1,255}\.exe$/i.test(name));
+    for (const imageName of imageNames) execFile('taskkill.exe', ['/F', '/T', '/IM', imageName], { windowsHide: true }, () => {});
+    return imageNames.length > 0;
 });
 
 // A folder Sail found can be chosen without opening the picker again: main hands out a one-time
@@ -3291,6 +3436,10 @@ async function launchGame(e, payload) {
         });
     };
 
+    if (gameMetadata.platform === 'steam' && gameMetadata.source !== 'sail-download' && isSteamInstall(exePath)) {
+        await ensureSteamOpen(gameId, { processes: getRunningProcessSnapshot,
+            onStart: () => { if (!e.sender.isDestroyed()) e.sender.send('steam-opens-first', gameName); } });
+    }
     const beforePreLaunch = phaseAuthority.resolve('pre-script');
     if (beforePreLaunch.preLaunchScript) await runScript(beforePreLaunch.preLaunchScript, true);
     const beforeCompanion = phaseAuthority.resolve('companion');
@@ -3344,6 +3493,9 @@ async function launchGame(e, payload) {
             if (launchDetails.highPriority) raisePriority(gameProcess.pid);
 
             const session = startTrackedSession(gameProcess.pid);
+            if (session && launchExt === '.exe' && !launchPlayDetectionPath) {
+                sessionPrograms.set(session.sessionId, { executablePath: launchExePath, store: ['steam', 'epic', 'gog'].includes(gameMetadata.platform) });
+            }
             gameProcess.on('close', () => {
                 try {
                     const afterClose = phaseAuthority.resolve('post-script');
@@ -3352,7 +3504,7 @@ async function launchGame(e, payload) {
                     console.warn('Post-launch script skipped because its local capability is no longer current.');
                 }
                 if (session && (!launchPlayDetectionPath || trackedExeName === launchExeName)) {
-                    finishRuntimeSession({
+                    endOrFollowSession(session, {
                         gameId,
                         libraryKey,
                         sessionId: session.sessionId,
@@ -3439,9 +3591,8 @@ function downloadHubFile(fileUrl, targetDir, redirects = 0) {
 
     let parsed;
     try { parsed = new URL(fileUrl); } catch (_) { return Promise.reject(new Error('Invalid download URL')); }
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        return Promise.reject(new Error('Only HTTP and HTTPS downloads are supported'));
-    }
+    // Also after a redirect: Sail Hub's own files only.
+    if (!isSailHubFileUrl(parsed.href)) return Promise.reject(new Error('This file is not from Sail Hub, so it was not downloaded.'));
 
     let fileName;
     try { fileName = decodeURIComponent(path.posix.basename(parsed.pathname)); }
@@ -3516,8 +3667,8 @@ async function resolveSteamMetadataForDownload(gameName, sourceId) {
     const cleanName = DownloadSourceLogic.cleanDownloadedGameName(gameName);
     if (!cleanName) return null;
     try {
-        const response = await remoteDataService.execute({ operation: 'steam.storeSearch', query: cleanName });
-        return DownloadSourceLogic.steamStoreMetadataForDownloadedGame(cleanName, response && response.data);
+        return await DownloadSourceLogic.findDownloadedGameOnSteam(cleanName, async query =>
+            (await remoteDataService.execute({ operation: 'steam.storeSearch', query }))?.data);
     } catch (_) {
         return null;
     }
@@ -3578,6 +3729,11 @@ function getLinuxDownloads() {
         // Installed Chromium first, then a hidden window of Sail's own browser engine, so no separate browser is needed.
         browserResolve: (pageUrl, sourceReferer) => resolveBuzzheavierWithBrowser(pageUrl, 40000, sourceReferer),
         resolveDirect: async (url, opts) => { const files = await resolveDirectUrl(url, opts); if (!files || !files.length) throw buildUnresolvedError(url); return files; },
+        // Shared with every torrent: the speed limit and the pause while a game runs apply to them as well.
+        torrentPool: () => {
+            const engine = linuxTorrents.enginePath({ packaged: app.isPackaged, resourcesPath: process.resourcesPath });
+            return fs.existsSync(engine) ? getAria2Pool(engine, linuxTorrents.engineArgs({ cacheDirectory: app.getPath('userData') })) : null;
+        },
         browserDownload: async args => {
             try {
                 return await downloadInSystemBrowser({
@@ -3593,6 +3749,7 @@ function getLinuxDownloads() {
                 throw error;
             }
         },
+        trash: folder => shell.trashItem(folder),
         removeDirectory: folder => removeOwnedInstallDirectory(folder, { protectedRoots: [app.getPath('userData'), app.getAppPath(), os.homedir()] })
     });
     linuxDownloads.initialize(); return linuxDownloads;
@@ -3821,6 +3978,7 @@ async function finishDownloadJob(jobRef, result, steamMetadataPromise = null) {
         gameName: String(publishedResult.gameName || 'Download').slice(0, 240),
         usable: publishedResult.usable === true,
         installFailed: publishedResult.installFailed === true,
+        filesDamaged: publishedResult.filesDamaged === true,
         warning,
         gameId: adopted ? adopted.gameId : 'launcher-device',
         execution: adopted && adopted.execution || null,
@@ -3840,20 +3998,63 @@ function installerTargetForDownload(downloadDir, installerPath) {
     return path.join(downloadDir, installerIsInsideExtractedPayload ? 'i' : '_game');
 }
 
+// Which installed files are not as they should be. Left-out languages and extras are missing on purpose, so
+// a missing file only counts when it is a program file, which is what an antivirus takes away.
+function installedFileProblem(result) {
+    const check = result && result.fileCheck;
+    if (!check) return '';
+    const list = names => names.slice(0, 3).join(', ') + (names.length > 3 ? ', …' : '');
+    const gone = (check.missing || []).filter(name => /\.(?:exe|dll)$/i.test(name));
+    if (check.damaged && check.damaged.length) return 'Installed, but some game files are damaged (' + list(check.damaged)
+        + '), so the game may not work. The setup is kept in the folder: run it again, or download the game again.';
+    if (gone.length) return 'Installed, but some game files are gone (' + list(gone)
+        + '). An antivirus may have removed them. Allow the game there, then run the setup in the folder again.';
+    return '';
+}
+
 function applyInstallerCompletionPolicy(result, opts) {
+    const problem = result && result.installed ? installedFileProblem(result) : '';
+    if (problem) { result.warning = problem; result.filesDamaged = true; }
     if (!result || (result.needsInstall !== true && result.installFailed !== true)) return result;
     result.autoAdd = false;
     result.exePath = '';
     if (result.installFailed) {
-        result.warning = 'Downloaded, but auto-install did not complete'
-            + (result.installError ? ' (' + result.installError + ')' : '')
-            + '. Open the folder and run setup.exe manually.';
+        const reason = String(result.installError || 'no game file was found afterwards');
+        const check = result.installCheck;
+        const damaged = check && check.damaged && check.damaged.length ? check.damaged : null;
+        const intact = check && check.checked > 0 && !damaged;
+        result.warning = damaged
+            ? 'The download is damaged (' + damaged.slice(0, 3).join(', ') + (damaged.length > 3 ? ', …' : '') + '), so the game could not be installed. Download it again or pick another mirror.'
+            : intact && result.unpackFailed
+            ? 'The download is complete, but the installer could not unpack it (' + reason + '). An antivirus may have blocked it, or the PC ran low on memory. Open the folder, run setup.exe manually and tick the option that limits it to 2 GB of RAM.'
+            : intact
+            ? 'The installer stopped before the game was ready (' + reason + '). The downloaded files are fine. Open the folder and run setup.exe manually.'
+            : /prompt was declined/i.test(reason)
+            ? 'Windows asked for permission and it was declined, so nothing was installed. Open the folder and run setup.exe manually.'
+            : 'The installer stopped before the game was ready (' + reason + '). Open the folder and run setup.exe manually. If it shows an error again, the download may be damaged, so download it again or pick another mirror.';
     } else if (opts && opts.autoInstall === false) {
         result.warning = 'Downloaded, but automatic setup is turned off. Open the folder and run setup.exe manually.';
     } else {
         result.warning = 'Downloaded, but setup could not be started. Open the folder and run setup.exe manually.';
     }
     return result;
+}
+
+// Finds out whether the download itself is to blame, with the checksums that come with the repack.
+async function checkFailedInstall(jobRef, setupPath, result, error, notify) {
+    if (error) {
+        result.installError = error.message;
+        result.unpackFailed = error.unpackFailed === true;
+        if (/prompt was declined/i.test(error.message)) return;
+    }
+    notify('The install failed. Checking the downloaded files…');
+    try {
+        result.installCheck = await downloadWork.run(jobRef, { type: 'repack-check', state: 'post_processing' },
+            work => runDownloadPreparation('verify-repack', path.dirname(setupPath), work));
+    } catch (checkError) {
+        if (/cancelled/i.test(checkError.message)) throw checkError;
+        console.error('The repack files could not be checked:', checkError.message);
+    }
 }
 
 async function retainDownloadJobError(jobRef) {
@@ -4604,7 +4805,14 @@ const downloadLinkHealthChecker = createDownloadLinkHealthChecker({
     )
 });
 
+// Node looks up only four names at a time, so a few dead trackers would hold up the working ones.
+function lookupTracker(host, _options, done) {
+    net.resolveHost(host, { queryType: 'A' }).then(
+        result => done(null, result.endpoints[0] && result.endpoints[0].address), error => done(error));
+}
+
 async function inspectDownloadLinkHealth(rawUrl, sourceId) {
+    if (/^magnet:/i.test(rawUrl)) return checkTorrentHealth(rawUrl, { lookup: lookupTracker });
     const normalizedSource = String(sourceId || '').toLowerCase();
     if (!isHealthTargetAllowed(rawUrl, normalizedSource)) {
         return { status: HEALTH_STATES.UNKNOWN, reason: 'unsupported-health-target', httpStatus: 0 };
@@ -5990,10 +6198,10 @@ async function extractArchive(archivePath, destDir, work) {
         console.error('[extract] 7-Zip failed for', archivePath, '-', err && err.message);
         if (!/\.zip$/i.test(archivePath)) throw err;
         if (work) await work.checkpoint();
-        const psQuote = (s) => "'" + String(s).replace(/'/g, "''") + "'";
-        const cmd = 'Expand-Archive -LiteralPath ' + psQuote(archivePath) + ' -DestinationPath ' + psQuote(destDir) + ' -Force';
         try {
-            await runOwnedChildProcess('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd], work);
+            // The names travel as data, never as part of the command: a download chooses its own file name.
+            const { file, args, options } = createArchivePowerShellInvocation('expand', archivePath, destDir);
+            await runOwnedChildProcess(file, args, work, { spawnOptions: options });
             if (work) await work.checkpoint();
             return destDir;
         } catch (fallbackError) {
@@ -6104,6 +6312,7 @@ function runSilentInstall(installerPath, targetDir, ctl, skipExtras, work) {
             SAIL_ARGS: innoArgs,
             SAIL_LAUNCH_GATE: launchGate,
             SAIL_MUTE_FLAG: path.join(app.getPath('userData'), '.installer_mute'),
+            SAIL_PRIORITY_FLAG: path.join(app.getPath('userData'), '.installer_low_priority'),
             SAIL_SKIP_REDIST: skipExtras ? '1' : '0',
             SAIL_STATUS_FILE: statusFile,
             SAIL_INNO_LOG: innoLogFile,
@@ -6138,9 +6347,14 @@ function runSilentInstall(installerPath, targetDir, ctl, skipExtras, work) {
         };
         proc.on('error', (e) => { cleanupInstallerPolicyFiles(); reject(e); });
         proc.on('close', (code) => {
+            let unpackError = '';
             try {
                 const trimmed = psOut.trim();
                 if (trimmed) console.log('[auto-install] ' + trimmed.replace(/\r?\n/g, ' | '));
+                try {
+                    const shown = fs.readFileSync(statusFile, 'utf8').match(/^INSTALL_ERROR (.+)$/m);
+                    if (shown) unpackError = shown[1].trim().slice(0, 200);
+                } catch (_) {}
                 let innoLog = '';
                 try {
                     const raw = fs.readFileSync(innoLogFile);
@@ -6154,6 +6368,7 @@ function runSilentInstall(installerPath, targetDir, ctl, skipExtras, work) {
             Promise.resolve(work && work.markInstallerExited()).catch(() => {}).finally(() => {
                 if (ctl.cancelled) return reject(new Error('Cancelled'));
                 if (code === 1223) return reject(new Error('Windows permission prompt was declined'));   // UAC cancelled
+                if (unpackError) return reject(Object.assign(new Error(unpackError), { unpackFailed: true }));
                 if (code !== 0) return reject(new Error('FitGirl installer failed with exit code ' + code));
                 resolve(0);
             });
@@ -6246,12 +6461,111 @@ function cleanRepackSource(dir, keepDir) {
     }
 }
 
+// Tells the page how far an install is: what is written so far against the size the source gives for the
+// installed game, then the file check. Without a known size there is no percentage to show.
+function createInstallProgress(wc, id, target, expectedBytes) {
+    const expected = Number(expectedBytes) > 0 ? Number(expectedBytes) : 0;
+    let polling = false;
+    const send = (phase, percent, label, extra = {}) => wc.send('download-progress', {
+        id, state: 'installing', phase, percent, label, phaseBytes: 0, phaseTotal: 0, ...extra
+    });
+    // The setup can write a little more or less than the page says, so 100% is only for "done".
+    const share = (done, total) => total > 0 ? Math.max(0, Math.min(99, Math.floor(done * 100 / total))) : null;
+    const unpacked = (bytes, label) => send('unpack', share(bytes, expected), label, { phaseBytes: bytes, phaseTotal: expected });
+    return {
+        starting: () => send('unpack', null, 'Starting the installer — approve the Windows admin prompt if it appears…'),
+        async watch() {
+            polling = true;
+            while (polling) {
+                let bytes = 0;
+                try { bytes = await preparedDirectorySize(target, null); } catch (_) {}
+                if (!polling) return;
+                if (bytes > 0) unpacked(bytes, expected
+                    ? 'Unpacking the game… ' + browserBytes(bytes) + ' of about ' + browserBytes(expected)
+                    : 'Unpacking the game… ' + browserBytes(bytes) + ' written');
+                await new Promise(resolve => setTimeout(resolve, 1500));
+            }
+        },
+        stop() { polling = false; },
+        finishing: bytes => send('unpack', null, 'Finishing up… ' + browserBytes(bytes) + ' installed'),
+        checking: progress => send('check', share(progress.doneBytes, progress.totalBytes),
+            'Checking the game files… ' + progress.done + ' of ' + progress.total,
+            { phaseBytes: progress.doneBytes, phaseTotal: progress.totalBytes }),
+        failedCheck: label => send('unpack', null, label)
+    };
+}
+
+function lowPriorityInstall() {
+    try { return fs.readFileSync(path.join(app.getPath('userData'), '.installer_low_priority'), 'utf8').trim() === '1'; }
+    catch (_) { return false; }
+}
+
+// Runs the repack's setup, waits until the game is there and checks its files. Fills in `result`.
+async function installRepack(jobRef, dir, result, opts, ctl, progress, target) {
+    const setupPath = result.exePath;
+    progress.starting();
+    progress.watch().catch(() => {});
+    try {
+        const exe = await downloadWork.run(jobRef, { type: 'installer', state: 'launching_installer' }, async work => {
+            // Blocks until the orphaned InnoSetup child (setup.tmp) has fully exited, so the game files are
+            // already written when it returns.
+            await runSilentInstall(setupPath, target, ctl, opts.skipRedist !== false, work);
+            await work.checkpoint();
+            progress.stop();
+            // A short settle catches any trailing writes (shortcuts, config) flushed in the
+            // last moment after the installer process exited.
+            await waitForDirSettle(target, ctl, progress.finishing, work);
+            await work.checkpoint();
+            // The exe occasionally lands a beat after the final byte - retry a couple times.
+            let found = (await scanDownloadedPayload(target, opts.gameName, work)).exePath;
+            for (let t = 0; !found && t < 3; t++) {
+                await new Promise(r => setTimeout(r, 3000));
+                await work.checkpoint();
+                found = (await scanDownloadedPayload(target, opts.gameName, work)).exePath;
+            }
+            if (found) {
+                await work.checkpoint();
+                try {
+                    result.fileCheck = await runDownloadPreparation('verify-install', target, work, { gentle: lowPriorityInstall() },
+                        state => { if (state.total && !ctl.cancelled) progress.checking(state); });
+                } catch (error) {
+                    if (ctl.cancelled || /cancelled/i.test(error.message)) throw error;
+                    console.error('The installed files could not be checked:', error.message);
+                }
+                await work.checkpoint();
+                // With damaged files, the setup is kept to run it again.
+                if (!installedFileProblem(result)) await runDownloadPreparation('clean-repack-source', dir, work, { keepDir: target });
+            }
+            return found;
+        });
+        if (exe) {
+            result.exePath = exe;
+            result.folder = target;
+            result.needsInstall = false;
+            result.installed = true;
+        } else {
+            // Installer ran but we couldn't find a game exe - keep the repack so
+            // the user can install it manually; report it instead of faking success.
+            // Clear exePath so setup.exe is never handed back as the launch target.
+            result.installFailed = true;
+            result.exePath = '';
+            await checkFailedInstall(jobRef, setupPath, result, null, progress.failedCheck);
+        }
+    } catch (error) {
+        progress.stop();
+        if (ctl.cancelled || /cancelled/i.test(error.message)) throw error;
+        result.installFailed = true;
+        result.exePath = '';
+        await checkFailedInstall(jobRef, setupPath, result, error, progress.failedCheck);
+    }
+}
+
 async function postProcessDownload(job, dir, opts) {
     return downloadWork.run(job, { type: 'post-processing', state: 'post_processing' }, work => postProcessDownloadBody(dir, opts, work));
 }
 
-async function runDownloadPreparation(operation, dir, work, extra = {}) {
-    return runOwnedWorker(DOWNLOAD_PREPARATION_WORKER, Object.assign({ operation, dir }, extra), work);
+async function runDownloadPreparation(operation, dir, work, extra = {}, onProgress = null) {
+    return runOwnedWorker(DOWNLOAD_PREPARATION_WORKER, Object.assign({ operation, dir }, extra), work, { onProgress });
 }
 
 async function scanDownloadedPayload(dir, gameName, work) {
@@ -6428,9 +6742,9 @@ function cleanPartial(dir, file) {
     } catch (e) {}
 }
 
-function getAria2Pool(aria2) {
+function getAria2Pool(aria2, extraArgs = []) {
     if (!aria2Pool || aria2Pool.options.binPath !== aria2) {
-        aria2Pool = new Aria2DaemonPool({ binPath: aria2, speedLimit: downloadSpeedLimitKiB || 0, held: downloadsHeldForGame });
+        aria2Pool = new Aria2DaemonPool({ binPath: aria2, speedLimit: downloadSpeedLimitKiB || 0, held: downloadsHeldForGame, extraArgs });
     }
     return aria2Pool;
 }
@@ -6488,44 +6802,7 @@ async function finishCapturedGameDownload(wc, id, dir, opts, ctl, job, steamMeta
         if (res.usable && res.needsInstall && res.exePath && opts.autoInstall !== false) {
             await downloadJobDirectories.setState(job, 'installing');
             const installTarget = installerTargetForDownload(dir, res.exePath);
-            let polling = true;
-            (async function pollSize() {
-                while (polling) {
-                    let bytes = 0;
-                    try { bytes = await preparedDirectorySize(installTarget, null); } catch (e) {}
-                    wc.send('download-progress', { id, state: 'installing', percent: 100, label: bytes > 0 ? 'Installing game... ' + browserBytes(bytes) + ' written' : 'Installing game... preparing files' });
-                    await new Promise(r => setTimeout(r, 2500));
-                }
-            })();
-            try {
-                const exe = await downloadWork.run(job, { type: 'installer', state: 'launching_installer' }, async work => {
-                    await runSilentInstall(res.exePath, installTarget, ctl, opts.skipRedist !== false, work);
-                    await work.checkpoint();
-                    polling = false;
-                    await waitForDirSettle(installTarget, ctl, null, work);
-                    await work.checkpoint();
-                    let found = (await scanDownloadedPayload(installTarget, opts.gameName, work)).exePath;
-                    for (let t = 0; !found && t < 3; t++) {
-                        await new Promise(r => setTimeout(r, 3000));
-                        await work.checkpoint();
-                        found = (await scanDownloadedPayload(installTarget, opts.gameName, work)).exePath;
-                    }
-                    if (found) {
-                        await work.checkpoint();
-                        await runDownloadPreparation('clean-repack-source', dir, work, { keepDir: installTarget });
-                    }
-                    return found;
-                });
-                if (exe) {
-                    res.exePath = exe; res.folder = installTarget; res.needsInstall = false; res.installed = true;
-                } else {
-                    res.installFailed = true; res.exePath = '';
-                }
-            } catch (e) {
-                polling = false;
-                if (ctl.cancelled || /cancelled/i.test(e.message)) throw e;
-                res.installFailed = true; res.exePath = ''; res.installError = e.message;
-            }
+            await installRepack(job, dir, res, opts, ctl, createInstallProgress(wc, id, installTarget, opts.installedBytes), installTarget);
         }
         if (ctl.cancelled) throw new Error('Cancelled');
         if (!res.usable) {
@@ -6729,7 +7006,7 @@ function normalizeDownloadRequest(value) {
     const input = exactGateAPayload(value, [
         'id', 'gameName', 'image', 'url', 'links', 'sourceId', 'mirrors', 'maxSpeed',
         'autoExtract', 'autoInstall', 'skipRedist', 'autoAdd', 'referrer', 'skipDebrid',
-        'rootCapabilityId', 'rootExpectedRevision', 'reportedDownloadBytes', 'approvedDownloadSizeBytes', 'debridRetryToken'
+        'rootCapabilityId', 'rootExpectedRevision', 'reportedDownloadBytes', 'installedBytes', 'approvedDownloadSizeBytes', 'debridRetryToken'
     ], 'Download request');
     const output = {
         id: boundedDownloadText(input.id, 'Download ID', 128, /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
@@ -6753,7 +7030,7 @@ function normalizeDownloadRequest(value) {
         }
         output.debridRetryToken = input.debridRetryToken;
     }
-    for (const field of ['reportedDownloadBytes', 'approvedDownloadSizeBytes']) {
+    for (const field of ['reportedDownloadBytes', 'installedBytes', 'approvedDownloadSizeBytes']) {
         if (input[field] === undefined || input[field] === null) continue;
         if (!Number.isSafeInteger(input[field]) || input[field] <= 0) throw new Error('The download size warning reference is invalid.');
         output[field] = input[field];
@@ -7129,66 +7406,7 @@ ipcMain.handle('download-game', async (e, opts) => {
             if (res.usable && res.needsInstall && res.exePath && opts.autoInstall !== false) {
                 await downloadJobDirectories.setState(continuation, 'installing');
                 const installTarget = installerTargetForDownload(dir, res.exePath);
-                let polling = true;
-                (async function pollSize() {
-                    while (polling) {
-                        let bytes = 0;
-                        try { bytes = await preparedDirectorySize(installTarget, null); } catch (e) {}
-                        wc.send('download-progress', {
-                            id, state: 'installing', percent: 100,
-                            label: bytes > 0
-                                ? 'Installing game… ' + browserBytes(bytes) + ' written (this can take several minutes — keep the launcher open)'
-                                : 'Installing game… preparing files (this can take several minutes — keep the launcher open)'
-                        });
-                        await new Promise(r => setTimeout(r, 2500));
-                    }
-                })();
-                try {
-                    wc.send('download-progress', { id, state: 'installing', percent: 100, label: 'Starting the installer — approve the Windows admin prompt if it appears…' });
-                    // runSilentInstall now blocks until the orphaned InnoSetup child (setup.tmp)
-                    // has fully exited, so the game files are already written when it returns.
-                    const exe = await downloadWork.run(continuation, { type: 'installer', state: 'launching_installer' }, async work => {
-                        await runSilentInstall(res.exePath, installTarget, ctl, opts.skipRedist !== false, work);
-                        await work.checkpoint();
-                        polling = false;
-                        // A short settle catches any trailing writes (shortcuts, config) flushed in the
-                        // last moment after the installer process exited.
-                        await waitForDirSettle(installTarget, ctl, (sz) => {
-                            wc.send('download-progress', { id, state: 'installing', percent: 100, label: 'Finishing up… ' + browserBytes(sz) + ' installed' });
-                        }, work);
-                        await work.checkpoint();
-                        // The exe occasionally lands a beat after the final byte - retry a couple times.
-                        let found = (await scanDownloadedPayload(installTarget, opts.gameName, work)).exePath;
-                        for (let t = 0; !found && t < 3; t++) {
-                            await new Promise(r => setTimeout(r, 3000));
-                            await work.checkpoint();
-                            found = (await scanDownloadedPayload(installTarget, opts.gameName, work)).exePath;
-                        }
-                        if (found) {
-                            await work.checkpoint();
-                            await runDownloadPreparation('clean-repack-source', dir, work, { keepDir: installTarget });
-                        }
-                        return found;
-                    });
-                    if (exe) {
-                        res.exePath = exe;
-                        res.folder = installTarget;
-                        res.needsInstall = false;
-                        res.installed = true;
-                    } else {
-                        // Installer ran but we couldn't find a game exe - keep the repack so
-                        // the user can install it manually; report it instead of faking success.
-                        // Clear exePath so setup.exe is never handed back as the launch target.
-                        res.installFailed = true;
-                        res.exePath = '';
-                    }
-                } catch (instErr) {
-                    polling = false;
-                    if (ctl.cancelled || /cancelled/i.test(instErr.message)) throw instErr;
-                    res.installFailed = true;
-                    res.exePath = '';
-                    res.installError = instErr.message;
-                }
+                await installRepack(continuation, dir, res, opts, ctl, createInstallProgress(wc, id, installTarget, opts.installedBytes), installTarget);
             }
 
             if (ctl.cancelled) throw new Error('Cancelled');
@@ -7448,6 +7666,12 @@ ipcMain.handle('nexus-mods', (_event, payload) => {
         default: throw new Error('Unknown Nexus Mods request.');
     }
 });
+// Covers from SteamGridDB with the person's own key. Answers never hold the key.
+let steamGridDb = null;
+registerCoverSearchIpc({ ipcMain, service: () => steamGridDb || (steamGridDb = createSteamGridDb({
+    filePath: path.join(app.getPath('userData'), 'steamgriddb.json'),
+    safeStorage: require('./runtime/protectedStorage').protectStorage(safeStorage), fetch: (url, options) => net.fetch(url, options)
+})) });
 ipcMain.handle('local-location', async (_event, payload) => {
     const input = exactGateAPayload(payload, ['target', 'action', 'gameId'], 'Local location');
     const place = localLocation(String(input.target || ''), String(input.gameId || ''));
@@ -7510,31 +7734,6 @@ else {
         });
     }
 
-    function readEpicRows() {
-        const manifestDir = path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests');
-        if (!fs.existsSync(manifestDir)) return [];
-
-        let games = [];
-        const files = fs.readdirSync(manifestDir).filter(f => f.endsWith('.item'));
-        files.forEach(f => {
-            try {
-                const data = JSON.parse(fs.readFileSync(path.join(manifestDir, f), 'utf8'));
-                if (data.bIsApplication && data.InstallLocation && data.AppName && data.DisplayName) {
-                    const exeName = data.LaunchExecutable || "";
-                    const fullExePath = exeName ? path.join(data.InstallLocation, exeName) : findBestExe(data.InstallLocation, data.DisplayName);
-
-                    games.push({
-                        name: data.DisplayName,
-                        executablePath: fullExePath || '',
-                        epicId: data.AppName,
-                        platform: 'epic'
-                    });
-                }
-            } catch(e) {}
-        });
-        return games;
-    }
-
     function readGogRows() {
         return new Promise(resolve => {
             exec('reg query "HKLM\\SOFTWARE\\WOW6432Node\\GOG.com\\Games" /s', (err, stdout) => {
@@ -7580,14 +7779,30 @@ else {
         }
         if (process.platform === 'linux') throw unsupportedError(`import-${source}-games`, `${source === 'epic' ? 'Epic Games' : 'GOG'} import is not available on Linux yet.`);
         if (source === 'steam') return { rows: await readWindowsSteamRows(), tag: 'steam-import', meta: {} };
-        if (source === 'epic') return { rows: readEpicRows(), tag: 'epic-import', meta: {} };
+        if (source === 'epic') return { rows: await readEpicLibraryRows(findBestExe), tag: 'epic-import', meta: {} };
         if (source === 'gog') return { rows: await readGogRows(), tag: 'gog-import', meta: {} };
         throw new Error('Unknown import source.');
     }
 
+    // Adds the rows to the library. Steam games come with the play time and last-played date Steam has for them.
+    async function addDiscoveredGames(source, rows, tag) {
+        const store = gateAProfileStore();
+        const result = store.registerDiscoveredGames(rows, tag);
+        if (source !== 'steam' || !result.importedCount) return result;
+        try {
+            const imported = new Set(result.importedGameIds);
+            const steamGames = await readSteamGamesPlayData();
+            const applied = store.applySteamPlayData(store.steamPlayDataRows(steamGames.games).filter(row => imported.has(row.gameId)), { mode: 'replace' });
+            return { ...result, state: applied.state, snapshot: applied.snapshot };
+        } catch (error) {
+            console.warn('Steam play time could not be read during the import:', error && error.message);
+            return result;
+        }
+    }
+
     async function importEveryDiscoveredGame(source) {
         const found = await discoverImportRows(source);
-        return { ...gateAProfileStore().registerDiscoveredGames(found.rows, found.tag), ...found.meta };
+        return { ...await addDiscoveredGames(source, found.rows, found.tag), foundCount: found.rows.length, ...found.meta };
     }
 
     ipcMain.handle('import-steam-games', () => importEveryDiscoveredGame('steam'));
@@ -7609,7 +7824,7 @@ else {
     ipcMain.handle('import-selected-games', async (event, payload) => {
         const input = exactGateAPayload(payload, ['scanId', 'keys'], 'Game import selection');
         const picked = importScans.take(event.sender.id, input.scanId, input.keys);
-        return { ...gateAProfileStore().registerDiscoveredGames(picked.rows, picked.tag), ...picked.meta, source: picked.source, pickedCount: picked.rows.length };
+        return { ...await addDiscoveredGames(picked.source, picked.rows, picked.tag), ...picked.meta, source: picked.source, pickedCount: picked.rows.length };
     });
 
     // Steam play data: read the play time and last-played dates Steam keeps for the Steam games in this
@@ -7621,9 +7836,12 @@ else {
             resolve(match ? match[1].trim().replace(/\//g, '\\') : path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Steam'));
         }));
     }
-    ipcMain.handle('steam-play-data-scan', async event => {
+    async function readSteamGamesPlayData() {
         const { readSteamPlayData } = require('./runtime/steamPlayData');
-        const found = await readSteamPlayData(process.platform === 'win32' ? { roots: [await windowsSteamRoot()] } : {});
+        return readSteamPlayData(process.platform === 'win32' ? { roots: [await windowsSteamRoot()] } : {});
+    }
+    ipcMain.handle('steam-play-data-scan', async event => {
+        const found = await readSteamGamesPlayData();
         const rows = gateAProfileStore().steamPlayDataRows(found.games);
         const scanId = steamPlayScans.create(event.sender.id, { source: 'steam', tag: 'steam-play-data', rows });
         return { scanId, accounts: found.accounts, rootsFound: found.rootsFound,
@@ -7668,11 +7886,13 @@ else {
     });
 
     app.whenReady().then(async () => {
+        limitWebPermissions(session.defaultSession, true);
         try { applyAdBlock(session.defaultSession); } catch (e) {}
         try { applyAdBlock(session.fromPartition(SOURCES_PARTITION)); } catch (e) {}
         runtimeRecovery = new RecoveryJournal(path.join(app.getPath('userData'), 'runtime', 'recovery.json'));
         if (process.platform === 'linux') {
             steamPlayWatcher = require('./runtime/steamPlaySessions').createSteamPlayWatcher({ journal: runtimeRecovery,
+                waiting: require('./runtime/steamPlaySessions').waitingFile(path.join(app.getPath('userData'), 'runtime', 'steam-waiting.json')),
                 onEnded: event => { sendRuntimeSessionEnded(event); evaluateDeferredQuit(); }, onChanged: sendRuntimeState });
             steamPlayWatcher.resume();
             // A Proton game is confirmed a few seconds after it starts; check again so Discord catches up.
@@ -7745,6 +7965,7 @@ else {
             });
             discordFriends.start();
         }
+        setTimeout(() => { try { legacyCloudReferences.rememberSaveNames(); } catch (error) { console.warn('Cloud save names were not read:', error.message); } }, 5000).unref();
         maintenanceService = registerMaintenanceIpc({
             app, ipcMain: supportedIpcMain, BrowserWindow, dialog, shell, providerEnabled: platformSupport.features.maintenance.available,
             findExecutable: findBestExe, authorizeIpcEvent,

@@ -75,6 +75,16 @@ function sourceDownloadSize(text, options = {}) {
     return candidates.length ? { bytes: candidates[0].bytes === undefined ? null : candidates[0].bytes, label: candidates[0].label, kind: candidates[0].kind } : null;
 }
 
+// "Original Size: 28.7/30.1 GB" on a FitGirl page: how big the installed game is. Counted as Windows counts,
+// which is what the page does. The largest of a range is with all the optional parts, as Sail installs it.
+function sourceInstalledBytes(text) {
+    const match = /(?:^|[\n\r])\s*original\s+size\s*:?\s*(?:from\s+|~\s*)?([\d.,]+(?:\s*[/~–-]\s*[\d.,]+)*)\s*(TB|GB|MB)\b/i.exec(String(text || ''));
+    if (!match) return null;
+    const amount = Math.max(...match[1].split(/[/~–-]/).map(normalizedNumber).filter(Number.isFinite), 0);
+    const bytes = Math.round(amount * 1024 ** { MB: 2, GB: 3, TB: 4 }[match[2].toUpperCase()]);
+    return bytes > 0 && Number.isSafeInteger(bytes) ? bytes : null;
+}
+
 function aggregateDownloadSizes(values) {
     const entries = Array.isArray(values) ? values : [];
     if (!entries.length || entries.some(entry => !entry || entry.status === 'down')) return null;
@@ -147,4 +157,4 @@ function torboxSizeWarning(service, links) {
     return oversized ? 'TorBox doesn’t support web links over 100 GB. Try a smaller link or download without TorBox.' : '';
 }
 
-module.exports = { aggregateDownloadSizes, estimateDownloadTime, formatBytes, parseSize, sourceDownloadSize, torboxSizeWarning, downloadSizeBytes, downloadSizeMismatch };
+module.exports = { aggregateDownloadSizes, estimateDownloadTime, formatBytes, parseSize, sourceDownloadSize, sourceInstalledBytes, torboxSizeWarning, downloadSizeBytes, downloadSizeMismatch };

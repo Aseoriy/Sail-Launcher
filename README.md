@@ -144,6 +144,17 @@ npm run build:native
 npm start
 ```
 
+The Linux packages also need the torrent engine (aria2), which is built from source once. On Ubuntu or Debian:
+
+```bash
+sudo apt install build-essential pkg-config libssl-dev zlib1g-dev
+mkdir -p ~/aria2-source && cd ~/aria2-source
+curl -fLO https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz
+curl -fLO https://github.com/c-ares/c-ares/releases/download/v1.34.9/c-ares-1.34.9.tar.gz
+cd - && npm run build:aria2 -- ~/aria2-source
+npm run build:linux
+```
+
 Packaged builds are written to the `dist` directory.
 
 ## Project Structure

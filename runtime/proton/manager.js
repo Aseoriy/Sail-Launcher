@@ -7,6 +7,7 @@ const { fileIdentity, identityMatches } = require('../../security/capabilityStor
 const { validateWindowsExecutable } = require('./executable');
 const { withModOverrides } = require('../mods/wineDlls');
 const wine = require('./wine');
+const { withSteamUpdate, withSystemUmuUpdate } = require('./steamUpdates');
 
 // A Steam game started outside Steam still needs its own app ID: with umu's generic "umu-default" the game runs as
 // SteamAppId=default, so the Steam API inside it cannot match the game and stats, DLC, cloud saves or menus that
@@ -78,6 +79,15 @@ function tomlString(value) {
     if (typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value)) throw Error('Invalid Proton configuration string.');
     return JSON.stringify(value);
 }
+// Each launch leaves a small file that umu-run reads as it starts. Only the newest are worth keeping.
+const KEPT_LAUNCH_RECORDS = 200;
+function pruneLaunchRecords(folder) {
+    const records = fs.readdirSync(folder).filter(name => name.endsWith('.toml')).flatMap(name => {
+        const file = path.join(folder, name);
+        try { return [{ file, at: fs.lstatSync(file).mtimeMs }]; } catch (_) { return []; }
+    }).sort((left, right) => right.at - left.at);
+    for (const { file } of records.slice(KEPT_LAUNCH_RECORDS)) { try { fs.unlinkSync(file); } catch (_) { /* tried again at the next launch */ } }
+}
 function scopeKey(scope) {
     for (const key of ['profileId', 'libraryId', 'gameId']) {
         if (typeof scope[key] !== 'string' || !scope[key] || scope[key].length > 160) throw Error('A scoped game is required for its Windows environment.');
@@ -112,7 +122,7 @@ class ProtonManager {
                 || !entry.umuIdentity || !entry.protonIdentity || !entry.rootIdentity) throw Error('Invalid Proton runtime entry.');
             ids.add(entry.id);
         }
-        return value.runtimes;
+        return value.runtimes.map(entry => wine.runtimeBackend(entry) === 'proton-umu' ? withSystemUmuUpdate(withSteamUpdate(entry, { fixtureRoot: this.fixtureRoot }), { fixtureRoot: this.fixtureRoot }) : entry);
     }
     verifyRuntime(entry) {
         if (wine.runtimeBackend(entry) === 'wine') return wine.verifyWineRuntime(entry, { fixtureRoot: this.fixtureRoot });
@@ -197,6 +207,14 @@ class ProtonManager {
         const same = runtimes.find(entry => entry.umuPath === umu.realPath && entry.protonRoot === root
             && identityMatches(entry.umuIdentity, umu) && identityMatches(entry.protonIdentity, proton));
         if (same) return { ...this.status(), registeredRuntimeId: same.id };
+        // The same two programs in the same places, updated since: games that use this version go on with it.
+        const updated = runtimes.find(entry => entry.umuPath === umu.realPath && entry.protonRoot === root);
+        if (updated) {
+            Object.assign(updated, { umuIdentity: umu, protonIdentity: proton, rootIdentity });
+            this.verifyRuntime(updated);
+            save(this.catalogFile, JSON.stringify({ protocol: 1, runtimes }, null, 2) + '\n');
+            return { ...this.status(), registeredRuntimeId: updated.id };
+        }
         if (runtimes.length >= 32) throw Error('The installed runtime catalog is full.');
         const entry = { id: crypto.randomUUID(), label: path.basename(root).slice(0, 160), umuPath: umu.realPath,
             protonRoot: root, umuIdentity: umu, protonIdentity: proton, rootIdentity };
@@ -282,12 +300,14 @@ class ProtonManager {
         if (backend === 'wine' && activity === 'preparation') throw Error('Separate Wine environment preparation remains unavailable.');
         const initializer = activity === 'preparation' ? this.preparationExecutable(runtime) : null;
         const step = activity === 'installation' ? require('./prerequisites').validateStep(installation.step, this) : null;
+        if (step?.kind === 'repack' && backend !== 'proton-umu') throw Error('Repacks install by themselves with Proton only.');
+        const environmentOverrides = step ? (step.kind === 'repack' ? validateDllOverrides(require('./prerequisites').repackOverrides(step)) : '') : gameOverrides;
         const key = scopeKey(scope), prefixRoot = path.join(this.root, backend === 'wine' ? 'wine-prefixes' : 'prefixes'), launches = path.join(this.root, 'launches');
         privateDirectory(this.root, true); privateDirectory(prefixRoot, true); privateDirectory(launches, true);
         const prefix = path.join(prefixRoot, key); privateDirectory(prefix, true);
         require('./saves').recoverSaveImport(prefix, details.executablePath, backend);
         const prefixIdentity = fileIdentity(prefix, 'directory');
-        if (backend === 'proton-umu' && !initializer && fs.readdirSync(launches).length >= 256) throw Error('Proton launch records need cleanup before another launch.');
+        if (backend === 'proton-umu' && !initializer) pruneLaunchRecords(launches);
         const config = path.join(launches, crypto.randomUUID() + '.toml');
         const gameId = backend === 'proton-umu' ? umuGameId(activity, steamApp, target.realPath) : 'umu-default';
         if (gameId !== 'umu-default') keepSteamGamePath(prefix, target.realPath);
@@ -314,14 +334,14 @@ class ProtonManager {
                 executablePath: runtime.winePath, executableIdentity: runtime.wineIdentity,
                 workingDirectory: step ? step.cwd.realPath : cwd.realPath, workingDirectoryIdentity: step ? step.cwd : cwd,
                 wineEnvironment: { activity, prefix, root: runtime.wineRoot, loader: runtime.loaderPath, server: runtime.serverPath,
-                    ...(gameOverrides && !step ? { dllOverrides: gameOverrides } : {}) },
+                    ...(environmentOverrides ? { dllOverrides: environmentOverrides } : {}) },
                 ...(activity === 'game' ? { gameTracking: require('./tracking').validateGameTracking({ backend: 'wine', target, prefix,
                     protonRoot: runtime.wineRoot, loaders: runtime.loaders }) } : {}),
                 argv: [step ? step.executable.realPath : target.realPath, ...(step ? step.argv : argv)]
             };
             return { executablePath: runtime.umuPath, executableIdentity: runtime.umuIdentity,
                 workingDirectory: step ? step.cwd.realPath : cwd.realPath, workingDirectoryIdentity: step ? step.cwd : cwd,
-                umuEnvironment: { activity, prefix, proton: runtime.protonRoot, ...(gameOverrides && !step ? { dllOverrides: gameOverrides } : {}),
+                umuEnvironment: { activity, prefix, proton: runtime.protonRoot, ...(environmentOverrides ? { dllOverrides: environmentOverrides } : {}),
                     ...(gameId !== 'umu-default' ? { gameId } : {}) },
                 ...(activity === 'game' ? { gameTracking: require('./tracking').validateGameTracking({ target, prefix, protonRoot: runtime.protonRoot }) } : {}),
                 argv: initializer ? [initializer.realPath, '--init'] : ['--config', config] };

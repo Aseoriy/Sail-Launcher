@@ -58,48 +58,165 @@ class LinuxControllers {
     }
 }
 
-// Windows: system idle time (GetLastInputInfo) ignores controllers, so a small PowerShell loop asks
-// XInput once a second and prints a line while any controller is being used.
-const XINPUT_SCRIPT = `
+// Windows: system idle time (GetLastInputInfo) ignores controllers, so a small PowerShell helper watches
+// them while a game runs. It reads them two independent ways, raw input (every kind of pad, also behind
+// a full-screen game) and XInput, and prints "active raw" / "active xinput" at most once a second.
+// "alive" every ten seconds shows that the helper itself still works.
+const CONTROLLER_SCRIPT = `
 $ErrorActionPreference = 'Stop'
-Add-Type -Namespace Sail -Name XInput -MemberDefinition '[DllImport("xinput1_4.dll")] public static extern int XInputGetState(int index, byte[] state);'
-$state = New-Object byte[] 16
-while ($true) {
-    $used = $false
-    for ($i = 0; $i -lt 4; $i++) {
-        if ([Sail.XInput]::XInputGetState($i, $state) -ne 0) { continue }
-        $sticks = @(8, 10, 12, 14) | ForEach-Object { [Math]::Abs([int][BitConverter]::ToInt16($state, $_)) }
-        if ([BitConverter]::ToUInt16($state, 4) -ne 0 -or $state[6] -gt 30 -or $state[7] -gt 30 -or ($sticks | Where-Object { $_ -ge ${STICK_THRESHOLD} })) { $used = $true }
+Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Threading; using System.Windows.Forms;
+namespace Sail {
+public class Pads : NativeWindow {
+    [StructLayout(LayoutKind.Sequential)] struct Device { public ushort Page, Usage; public int Flags; public IntPtr Window; }
+    [DllImport("xinput1_4.dll")] static extern int XInputGetState(int index, byte[] state);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterRawInputDevices(Device[] devices, int count, int size);
+    [DllImport("user32.dll")] static extern int GetRawInputData(IntPtr input, uint command, byte[] data, ref int size, int headerSize);
+    [DllImport("user32.dll")] static extern int GetRawInputDeviceInfoW(IntPtr device, uint command, byte[] data, ref int size);
+    [DllImport("hid.dll")] static extern int HidP_GetCaps(byte[] preparsed, byte[] caps);
+    [DllImport("hid.dll")] static extern int HidP_GetValueCaps(int type, byte[] caps, ref ushort count, byte[] preparsed);
+    [DllImport("hid.dll")] static extern int HidP_GetUsages(int type, ushort page, ushort link, ushort[] usages, ref int count, byte[] preparsed, byte[] report, int length);
+    [DllImport("hid.dll")] static extern int HidP_GetUsageValue(int type, ushort page, ushort link, ushort usage, out uint value, byte[] preparsed, byte[] report, int length);
+    const int Success = 0x00110000;
+    class Axis { public ushort Page, Link, Usage; public int Bits; public bool Signed; public double Range, Rest = double.NaN; }
+    class Pad { public byte[] Preparsed; public List<Axis> Axes = new List<Axis>(); public string Buttons; }
+    readonly Dictionary<IntPtr, Pad> pads = new Dictionary<IntPtr, Pad>();
+    static volatile bool raw, xinput;
+
+    public Pads() {
+        CreateHandle(new CreateParams { Parent = new IntPtr(-3) });
+        var list = new List<Device>();
+        foreach (ushort usage in new ushort[] { 4, 5, 8 }) list.Add(new Device { Page = 1, Usage = usage, Flags = 0x100, Window = Handle });
+        RegisterRawInputDevices(list.ToArray(), list.Count, Marshal.SizeOf(typeof(Device)));
     }
-    if ($used) { [Console]::Out.WriteLine('active'); [Console]::Out.Flush() }
-    Start-Sleep -Milliseconds 1000
-}`;
+    static Pad Open(IntPtr device) {
+        var pad = new Pad(); int size = 0;
+        GetRawInputDeviceInfoW(device, 0x20000005, null, ref size);
+        if (size <= 0) return pad;
+        var preparsed = new byte[size]; var caps = new byte[64];
+        if (GetRawInputDeviceInfoW(device, 0x20000005, preparsed, ref size) <= 0 || HidP_GetCaps(preparsed, caps) != Success) return pad;
+        ushort count = BitConverter.ToUInt16(caps, 48); var values = new byte[72 * Math.Max((int)count, 1)];
+        if (count > 0 && HidP_GetValueCaps(0, values, ref count, preparsed) == Success) for (int i = 0; i < count; i++) {
+            int at = i * 72; ushort page = BitConverter.ToUInt16(values, at), usage = BitConverter.ToUInt16(values, at + 56);
+            if (!(page == 1 && usage >= 0x30 && usage <= 0x39 || page == 2)) continue;
+            int bits = BitConverter.ToUInt16(values, at + 18), min = BitConverter.ToInt32(values, at + 40), max = BitConverter.ToInt32(values, at + 44);
+            pad.Axes.Add(new Axis { Page = page, Usage = usage, Link = BitConverter.ToUInt16(values, at + 6), Bits = bits, Signed = min < 0 && max > min,
+                Range = max > min ? (double)max - min : Math.Pow(2, bits) - 1 });
+        }
+        pad.Preparsed = preparsed; return pad;
+    }
+    // Pads such as the DualSense report all the time, so only a real change counts: a button, or an axis by a fifth of its way.
+    static bool Changed(Pad pad, byte[] report) {
+        bool changed = false; int count = 128; var usages = new ushort[128];
+        if (HidP_GetUsages(0, 9, 0, usages, ref count, pad.Preparsed, report, report.Length) == Success) {
+            var down = string.Join(",", new List<ushort>(usages).GetRange(0, count));
+            if (pad.Buttons != null && pad.Buttons != down) changed = true;
+            pad.Buttons = down;
+        }
+        foreach (var axis in pad.Axes) {
+            uint raw; if (HidP_GetUsageValue(0, axis.Page, axis.Link, axis.Usage, out raw, pad.Preparsed, report, report.Length) != Success) continue;
+            double value = axis.Signed && axis.Bits < 32 && (raw >> (axis.Bits - 1) & 1) == 1 ? (double)raw - Math.Pow(2, axis.Bits) : axis.Signed ? (double)(int)raw : (double)raw;
+            if (double.IsNaN(axis.Rest)) axis.Rest = value;
+            else if (Math.Abs(value - axis.Rest) >= (axis.Usage == 0x39 ? 1 : axis.Range / 5)) { axis.Rest = value; changed = true; }
+        }
+        return changed;
+    }
+    protected override void WndProc(ref Message message) {
+        if (message.Msg == 0xFF && !raw) try {
+            int header = 8 + 2 * IntPtr.Size, size = 0;
+            GetRawInputData(message.LParam, 0x10000003, null, ref size, header);
+            var data = new byte[size];
+            if (size > header + 8 && GetRawInputData(message.LParam, 0x10000003, data, ref size, header) == size && BitConverter.ToInt32(data, 0) == 2) {
+                var device = new IntPtr(IntPtr.Size == 8 ? BitConverter.ToInt64(data, 8) : BitConverter.ToInt32(data, 8));
+                Pad pad; if (!pads.TryGetValue(device, out pad)) pads[device] = pad = Open(device);
+                int length = BitConverter.ToInt32(data, header), reports = BitConverter.ToInt32(data, header + 4);
+                for (int i = 0; pad.Preparsed != null && i < reports; i++) {
+                    var report = new byte[length]; Buffer.BlockCopy(data, header + 8 + i * length, report, 0, length);
+                    if (Changed(pad, report)) raw = true;
+                }
+            }
+        } catch (Exception) { }
+        base.WndProc(ref message);
+    }
+    // On its own thread, so a slow or stuck XInput cannot hold up raw input.
+    static void PollXInput() {
+        var state = new byte[16];
+        while (true) {
+            for (int i = 0; i < 4; i++) {
+                if (XInputGetState(i, state) != 0) continue;
+                bool used = BitConverter.ToUInt16(state, 4) != 0 || state[6] > 30 || state[7] > 30;
+                for (int at = 8; at < 16; at += 2) used |= Math.Abs((int)BitConverter.ToInt16(state, at)) >= ${STICK_THRESHOLD};
+                if (used) xinput = true;
+            }
+            Thread.Sleep(500);
+        }
+    }
+    static int ticks;
+    static void Say(string line) { Console.Out.WriteLine(line); Console.Out.Flush(); }
+    static void Report() {
+        try {
+            if (ticks++ % 10 == 0) Say("alive");
+            if (raw) { raw = false; Say("active raw"); }
+            if (xinput) { xinput = false; Say("active xinput"); }
+        } catch (Exception) { Environment.Exit(0); }
+    }
+    public static void Run() {
+        var window = new Pads(); var timer = new System.Windows.Forms.Timer { Interval = 1000 };
+        new Thread(PollXInput) { IsBackground = true }.Start();
+        timer.Tick += delegate { Report(); };
+        timer.Start(); Application.Run(); GC.KeepAlive(window);
+    }
+}
+}
+'@
+[Sail.Pads]::Run()`;
+
+const SILENT_MS = 60000, RETRY_MS = 60000;
 
 class WindowsControllers {
     constructor({ now = Date.now, spawnProcess = spawn } = {}) {
         this.now = now;
         this.spawnProcess = spawnProcess;
         this.child = null;
-        this.failed = false;
         this.lastAt = 0;
+        this.heardAt = 0;
+        this.retryAt = 0;
+        this.starts = 0;
+        this.seen = { raw: 0, xinput: 0 };
     }
 
+    // A helper that stopped or went silent is started again, but not more than once a minute.
     open() {
-        if (this.child || this.failed) return;
-        const encoded = Buffer.from(XINPUT_SCRIPT, 'utf16le').toString('base64');
+        if (this.child && this.now() - this.heardAt > SILENT_MS) { console.error('Controller helper went silent; starting it again.'); this.stop(); }
+        if (this.child || this.now() < this.retryAt) return;
+        const encoded = Buffer.from(CONTROLLER_SCRIPT, 'utf16le').toString('base64');
         const child = this.spawnProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
             { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
         this.child = child;
-        child.stdout.on('data', () => { this.lastAt = this.now(); });
-        child.on('error', () => { this.failed = true; this.child = null; });
-        child.on('exit', code => { if (this.child === child) { this.child = null; if (code) this.failed = true; } });
+        this.starts++;
+        this.heardAt = this.now();
+        this.retryAt = this.now() + RETRY_MS;
+        child.stdout.on('data', data => {
+            if (this.child !== child) return;
+            this.heardAt = this.now();
+            for (const [, source] of String(data).matchAll(/active (raw|xinput)/g)) { this.seen[source]++; this.lastAt = this.now(); }
+        });
+        const gone = reason => { if (this.child === child) { this.child = null; console.error('Controller helper stopped:', reason); } };
+        child.on('error', error => gone(error.message));
+        child.on('exit', code => gone(`exit code ${code}`));
     }
 
     poll() { this.open(); }
 
-    close() {
-        if (this.child) { try { this.child.kill(); } catch (_) {} this.child = null; }
+    stop() {
+        const child = this.child;
+        this.child = null;
+        if (child) { try { child.kill(); } catch (_) {} }
     }
+
+    close() { this.stop(); this.retryAt = 0; this.starts = 0; this.seen = { raw: 0, xinput: 0 }; }
+
+    status() { return { starts: this.starts, running: !!this.child, ...this.seen }; }
 }
 
 function createControllerActivity(platform = process.platform, options = {}) {
@@ -108,9 +225,10 @@ function createControllerActivity(platform = process.platform, options = {}) {
     return {
         poll: () => source.poll(),
         lastActivityAt: () => source.lastAt,
+        status: () => source.status ? source.status() : null,
         // Devices are only open (and PowerShell only runs) while a game is running.
         setActive: active => { if (!active) source.close(); }
     };
 }
 
-module.exports = { createControllerActivity, LinuxControllers, WindowsControllers, XINPUT_SCRIPT };
+module.exports = { createControllerActivity, LinuxControllers, WindowsControllers, CONTROLLER_SCRIPT };

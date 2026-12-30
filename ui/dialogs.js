@@ -275,6 +275,8 @@
                 if (event.target === pickFilter) event.preventDefault();
                 return;
             }
+            // Enter on Cancel means Cancel, not the main button.
+            if (event.key === 'Enter' && event.target && event.target.closest && event.target.closest('.sail-dialog-cancel')) { event.preventDefault(); cancel(); return; }
             if (event.key === 'Enter' && (!input || event.target === input)) { event.preventDefault(); accept(); }
             if (event.key === 'Tab' && kind === 'pick') {
                 const focusable = [...card.querySelectorAll('button, input')].filter(element => !element.disabled && !element.hidden);

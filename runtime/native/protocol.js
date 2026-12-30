@@ -52,11 +52,12 @@ function validateWorkingDirectory(selected, { fixtureRoot = null, expected = nul
     fs.accessSync(canonical, fs.constants.X_OK);
     return identity;
 }
+const UNUSABLE_OPTIONS = [['steamAppId', 'starting through Steam'], ['preLaunchScript', 'a script before the game'], ['postLaunchScript', 'a script after the game'],
+    ['companion', 'a companion app'], ['companionPath', 'a companion app'], ['playDetectionPath', 'a separate program to track'],
+    ['runAsAdmin', 'running as administrator'], ['highPriority', 'high priority']];
 function assertNativeOptions(details) {
-    if (details.steamAppId || details.preLaunchScript || details.postLaunchScript || details.companion || details.companionPath
-        || details.playDetectionPath || details.runAsAdmin || details.highPriority) {
-        throw nativeError('SAIL_NATIVE_OPTIONS_UNSUPPORTED', 'This native launch has unsupported Steam, script, companion, tracking, elevation or priority options. Review its local setup; those options have not been removed.');
-    }
+    const used = [...new Set(UNUSABLE_OPTIONS.filter(([key]) => details[key]).map(([, name]) => name))];
+    if (used.length) throw nativeError('SAIL_NATIVE_OPTIONS_UNSUPPORTED', `This game’s launch setup uses something unsupported on Linux: ${used.join(', ')}. Nothing was changed.`);
 }
 function encodeConfig({ sessionId, nonce, directory, executable, cwd, argv, gameTracking }) {
     if (!UUID.test(sessionId) || !/^[0-9a-f]{64}$/.test(nonce)) throw nativeError('SAIL_NATIVE_PROTOCOL', 'Invalid native session identity.');

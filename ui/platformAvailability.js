@@ -64,6 +64,8 @@ function installPlatformAvailability(document, ipc) {
         const controls = document.querySelector('.titlebar-controls');
         if (controls) controls.style.flexShrink = '0';
         const features = support.features;
+        // Sail follows a Linux game's own processes, so there is no file to choose for it.
+        if (support.platform === 'linux') { const row = document.getElementById('playDetectionPath')?.closest('.addf'); if (row) row.style.display = 'none'; }
         // Controls stay disabled only while the feature behind them is unavailable.
         const groups = [
             ['#autoStartToggle', features.autostart],

@@ -22,27 +22,37 @@ function proxiesOf(mods, folder = null) {
     }
     return [...found].sort();
 }
+// Loaders that were put in the game by hand or by their own installer: what lies next to the program, and the files they start through.
+const LOADERS = [['geode.dll', ['xinput1_4']], ['bepinex', ['winhttp']], ['melonloader', ['version', 'winhttp', 'winmm']]];
+function loadersBeside(executable) {
+    let names;
+    try { names = new Set(fs.readdirSync(path.dirname(executable)).map(name => name.toLowerCase())); } catch (_) { return []; }
+    return LOADERS.filter(([mark]) => names.has(mark)).flatMap(([, files]) => files.filter(name => names.has(`${name}.dll`)));
+}
 const overridesFor = names => names.map(name => `${name}=n,b`).join(';');
 
 /** `approved` (what the person set for this game) and what the game's mods need. What the person set always wins. */
 function withModOverrides(approved, executable) {
+    const own = new Set(String(approved || '').split(';').flatMap(entry => entry.split('=')[0].split(',')).map(name => name.toLowerCase().replace(/\.dll$/, '')));
+    const names = [...new Set([...managedLoaders(executable), ...loadersBeside(executable)])].filter(name => !own.has(name)).sort();
+    return [approved, overridesFor(names)].filter(Boolean).join(';');
+}
+/** The files of mods that Sail itself put next to the program. */
+function managedLoaders(executable) {
     let folder = path.dirname(executable);
     for (let up = 0; up < 5; up++, folder = path.dirname(folder)) {
         const list = path.join(folder, HOME, 'mods.json');
-        let state;
         try {
             const stat = fs.lstatSync(list);
-            if (!stat.isFile() || stat.size > MAX_LIST) return approved;
-            state = JSON.parse(fs.readFileSync(list, 'utf8'));
+            if (!stat.isFile() || stat.size > MAX_LIST) return [];
+            const state = JSON.parse(fs.readFileSync(list, 'utf8'));
+            return proxiesOf(state && state.mods, path.relative(folder, path.dirname(executable)).split(path.sep).join('/'));
         } catch (error) {
             if (['ENOENT', 'ENOTDIR'].includes(error.code)) continue;
-            return approved; // a damaged list never stops the game
+            return []; // a damaged list never stops the game
         }
-        const own = new Set(String(approved || '').split(';').flatMap(entry => entry.split('=')[0].split(',')).map(name => name.toLowerCase().replace(/\.dll$/, '')));
-        const names = proxiesOf(state && state.mods, path.relative(folder, path.dirname(executable)).split(path.sep).join('/')).filter(name => !own.has(name));
-        return [approved, overridesFor(names)].filter(Boolean).join(';');
     }
-    return approved;
+    return [];
 }
 
 module.exports = { proxiesOf, overridesFor, withModOverrides };

@@ -22,7 +22,7 @@ const unrar = require('node-unrar-js');
         }
         if (!archivePath || !targetPath) throw new Error('RAR worker received an incomplete extraction request.');
 
-        const extractor = await unrar.createExtractorFromFile({ filepath: archivePath, targetPath });
+        const extractor = await require('./rarNames').openSafely(unrar, archivePath, targetPath);
         const result = extractor.extract();
         let count = 0;
         // The iterator performs the actual extraction as it is consumed.

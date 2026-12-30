@@ -1,6 +1,7 @@
 'use strict';
 const hosts = require('./downloadHostResolvers');
 const { downloadUrl, resolverRequest, BROWSER_UA } = require('./linuxDownloadTransfer');
+const { torrentSource } = require('./linuxTorrentTransfer');
 function headersFor(file) {
     const output = {};
     for (const header of file.headers || []) {
@@ -35,12 +36,16 @@ async function resolve(link, options, work, services = {}) {
     } finally { clearTimeout(timer); await work.setStop(null); }
 }
 // Files from Sail's full link resolver (FileCrypt containers, Cloudflare-protected hosts through a browser) become plain HTTPS transfers.
-function normalizeManagedFiles(files) {
+// torrents: whether the engine that downloads them is there.
+function normalizeManagedFiles(files, { torrents = false } = {}) {
     if (!Array.isArray(files) || !files.length) throw Error('This host did not return a download. Try another mirror, or download it in your browser and use "Choose archive".');
     if (files.length > 32) throw Error('This host returned more than 32 files. Download the archive parts separately and import them.');
     return files.map(file => {
-        if (!file || file.kind === 'magnet' || /^magnet:/i.test(String(file.url || '')) || /\.torrent(?:[?#]|$)/i.test(String(file.url || ''))) {
-            throw Error('Sail downloads torrents through a debrid service on Linux. Connect TorBox or Real-Debrid in Download settings, or download it with a torrent app and use "Choose archive".');
+        if (!file) throw Error('This host did not return a download. Try another mirror, or download it in your browser and use "Choose archive".');
+        const torrent = torrentSource(file);
+        if (torrent) {
+            if (!torrents) throw Error('Sail’s torrent engine is missing. Reinstall Sail, or connect TorBox or Real-Debrid in Download settings.');
+            return { torrent, name: file.name || '', headers: torrent.kind === 'torrent' ? headersFor({ headers: Array.isArray(file.headers) ? file.headers : [] }) : {} };
         }
         // The page is opened in the installed browser, which saves the file itself (see runtime/systemBrowserDownload.js).
         if (file.assisted) {

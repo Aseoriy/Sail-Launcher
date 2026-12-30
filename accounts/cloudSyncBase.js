@@ -29,6 +29,7 @@ function cleanBase(value) {
     if (!Number.isSafeInteger(revision) || revision < 1 || !Number.isFinite(syncedAt) || syncedAt <= 0) return null;
     const base = { revision, syncedAt };
     if (typeof value.via === 'string' && ['upload', 'download', 'adopted'].includes(value.via)) base.via = value.via;
+    if (typeof value.content === 'string' && /^[0-9a-f]{64}$/.test(value.content)) base.content = value.content;
     return base;
 }
 
@@ -41,9 +42,11 @@ class CloudSyncBaseStore {
     read() {
         if (this.entries) return this.entries;
         const entries = new Map();
+        this.account = '';
         try {
             const parsed = JSON.parse(this.fs.readFileSync(this.filePath, 'utf8'));
             if (parsed && parsed.protocol === PROTOCOL && parsed.bases && typeof parsed.bases === 'object') {
+                if (typeof parsed.account === 'string') this.account = parsed.account;
                 for (const [key, value] of Object.entries(parsed.bases).slice(0, MAX_ENTRIES)) {
                     const base = cleanBase(value);
                     if (base && key.split('|').length === 3) entries.set(key, base);
@@ -61,13 +64,23 @@ class CloudSyncBaseStore {
 
     write() {
         const entries = this.read();
-        const value = JSON.stringify({ protocol: PROTOCOL, bases: Object.fromEntries(entries) }) + '\n';
+        const value = JSON.stringify({ protocol: PROTOCOL, ...(this.account ? { account: this.account } : {}), bases: Object.fromEntries(entries) }) + '\n';
         this.fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
         const temp = this.filePath + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
         const fd = this.fs.openSync(temp, 'wx', 0o600);
         try { this.fs.writeFileSync(fd, value); this.fs.fsyncSync(fd); } finally { this.fs.closeSync(fd); }
         try { this.fs.renameSync(temp, this.filePath); }
         finally { try { this.fs.unlinkSync(temp); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+    }
+
+    // The versions belong to one Sail account; those of another account say nothing about this one's files.
+    useAccount(accountId) {
+        const id = String(accountId || '');
+        const entries = this.read();
+        if (!id || this.account === id) return;
+        if (this.account) entries.clear();
+        this.account = id;
+        this.write();
     }
 
     get(profileId, libraryId, logicalKey) {
@@ -78,9 +91,9 @@ class CloudSyncBaseStore {
 
     // Revisions only move forward for a given key, except when the user picks an older version
     // on purpose (a restore), which passes { allowOlder: true }.
-    set(profileId, libraryId, logicalKey, revision, via, { allowOlder = false } = {}) {
+    set(profileId, libraryId, logicalKey, revision, via, { allowOlder = false, content = '' } = {}) {
         const key = baseKey(profileId, libraryId, logicalKey);
-        const base = cleanBase({ revision, syncedAt: this.now(), via });
+        const base = cleanBase({ revision, syncedAt: this.now(), via, content });
         if (!key || !base) return null;
         const entries = this.read();
         const current = entries.get(key);

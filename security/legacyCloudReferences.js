@@ -1,6 +1,8 @@
 'use strict';
 
 const crypto = require('crypto');
+const { plainName, listGameSaves } = require('./cloudSaveNames');
+const { tagIn, listLauncherCopies } = require('./launcherCopyNames');
 
 const REFERENCE_PATTERN = /^[0-9a-f-]{36}$/i;
 const CONFIG_ENTRY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -12,6 +14,8 @@ class LegacyCloudReferenceStore {
         this.now = typeof options.now === 'function' ? options.now : () => Date.now();
         this.makeId = typeof options.makeId === 'function' ? options.makeId : () => crypto.randomUUID();
         this.ttlMs = Number.isSafeInteger(options.ttlMs) ? options.ttlMs : 15 * 60 * 1000;
+        this.saveNames = options.saveNames || null;
+        this.launcherNames = options.launcherNames || null;
         this.records = new Map();
     }
 
@@ -28,15 +32,13 @@ class LegacyCloudReferenceStore {
                 gameId,
                 artifactType,
                 configEntryId: '',
-                gameName: 'sail_library',
+                gameName: this.launcherName(store, active),
                 subFolder: 'Config'
             };
         }
         const metadata = store.activeGameMetadata(gameId);
-        const safeName = String(metadata.name || 'Game')
-            .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '')
-            .slice(0, 120) || 'Game';
         if (artifactType === 'game-save' && !configEntryId) {
+            const safeName = this.saveNames ? this.saveNames.nameFor(active.libraryId, store.loadActiveSnapshot().myGames, gameId) : plainName(metadata.name);
             return {
                 ...active,
                 gameId,
@@ -58,6 +60,34 @@ class LegacyCloudReferenceStore {
             };
         }
         throw new Error('The cloud artifact scope does not match the active game.');
+    }
+
+    launcherName(store, active) {
+        if (!this.launcherNames) return 'sail_library';
+        const profile = store.getState().profiles.find(item => item.id === active.profileId);
+        const library = profile.libraries.find(item => item.id === active.libraryId);
+        return this.launcherNames.nameFor(`${active.profileId}|${active.libraryId}`, profile.name, library.name);
+    }
+
+    /** From here on this library's copy on a drive has this name, also after a rename. */
+    useLauncherName(scope, name = scope.gameName) {
+        if (scope.artifactType === 'launcher-config') this.launcherNames?.remember(`${scope.profileId}|${scope.libraryId}`, name);
+    }
+
+    /** Versions at the provider for this scope. A game's saves can be under more than one name (see cloudSaveNames.js). */
+    async listVersions(scope, list, { byPrefix = true } = {}) {
+        if (scope.artifactType === 'launcher-config' && this.launcherNames) {
+            return listLauncherCopies(this.launcherNames, `${scope.profileId}|${scope.libraryId}`, scope.gameName, list, byPrefix);
+        }
+        if (scope.artifactType !== 'game-save' || !this.saveNames) return list(scope.gameName, scope.subFolder);
+        return listGameSaves(this.saveNames, { libraryId: scope.libraryId, games: this.getProfileStore().loadActiveSnapshot().myGames,
+            gameId: scope.gameId, list: name => list(name, `${name}/Saves`) });
+    }
+
+    /** Called soon after start, before a game can be renamed. */
+    rememberSaveNames() {
+        const store = this.getProfileStore();
+        this.saveNames?.remember(store.activeScope().libraryId, store.loadActiveSnapshot().myGames);
     }
 
     prune(now) {
@@ -87,13 +117,16 @@ class LegacyCloudReferenceStore {
                 gameId: scope.gameId,
                 artifactType: scope.artifactType,
                 configEntryId: scope.configEntryId,
+                ...(row.kind === 'other' && tagIn(row.filename) ? { copyName: String(row.filename).replace(/\.json$/i, '') } : {}),
                 expiresAt: now + this.ttlMs
             });
             return {
                 reference,
                 name: String(row && row.name || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 512),
                 date: String(row && row.date || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 128),
-                size: Number.isFinite(Number(row && row.size)) && Number(row.size) >= 0 ? Number(row.size) : null
+                size: Number.isFinite(Number(row && row.size)) && Number(row.size) >= 0 ? Number(row.size) : null,
+                ...(['own', 'shared', 'other'].includes(row.kind) ? { kind: row.kind } : {}),
+                ...(row.label ? { label: String(row.label).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 120) } : {})
             };
         }).filter(Boolean);
     }

@@ -64,7 +64,8 @@ function createNexusMods({ filePath, workFolder, safeStorage, version, askInWind
     const available = testing || !!signer;
     let refused = false, signing = null, renewing = null;
     // Left behind when Sail was closed during a download.
-    fs.rm(workFolder, { recursive: true, force: true }, () => {});
+    // What an earlier run left behind. A download waits for this, or its folder would be cleared away too.
+    const cleared = fs.promises.rm(workFolder, { recursive: true, force: true }).catch(() => {});
 
     const canStore = () => { try { return !!safeStorage.isEncryptionAvailable(); } catch (_) { return false; } };
     function saved() {
@@ -301,6 +302,7 @@ function createNexusMods({ filePath, workFolder, safeStorage, version, askInWind
             const linkFor = pass => ask(`/v1/games/${wanted.domain}/mods/${wanted.modId}/files/${wanted.fileId}/download_link.json${pass ? `?${new URLSearchParams({ key: pass.key, expires: pass.expires })}` : ''}`, { signal: control.signal });
             // Premium may have ended since the person connected: then the window is asked after all.
             const folder = path.join(workFolder, id), fresh = path.join(folder, 'download');
+            await cleared;
             await fs.promises.mkdir(folder, { recursive: true });
             if (control.signal.aborted) throw cancelled();
             let links = account.premium ? await linkFor(null).catch(error => { if (error.status === 403) return null; throw error; }) : null;

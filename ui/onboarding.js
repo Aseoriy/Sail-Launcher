@@ -665,19 +665,30 @@ function installOnboarding({ document, window = document.defaultView, ipc, invok
 
             // Steam library
             if (steamAvailable) {
-                const steamState = h(document, 'div', { class: 'ob-card-state', text: 'Finds installed games in your Steam libraries and adds them here.' });
+                const steamState = h(document, 'div', { class: 'ob-card-state', text: 'Finds the games installed through Steam and lets you pick which ones to add.' });
                 const steamButton = h(document, 'button', { type: 'button', class: 'ob-btn is-quiet', text: 'Look for Steam games' });
                 steamButton.addEventListener('click', async () => {
                     steamButton.disabled = true; steamState.textContent = 'Looking…'; steamState.dataset.tone = '';
                     try {
-                        const result = await ipc.invoke('import-steam-games');
+                        const scan = await ipc.invoke('import-scan-games', { source: 'steam' });
+                        const found = Array.isArray(scan && scan.games) ? scan.games : [];
+                        let result = null, picked = null;
+                        if (alive && found.some(game => !game.inLibrary)) {
+                            state.picking = true;
+                            try { picked = await hooks.pickSteamGames(scan); } finally { if (state) state.picking = false; }
+                            if (picked && picked.length) {
+                                steamState.textContent = 'Adding...';
+                                result = await ipc.invoke('import-selected-games', { scanId: scan.scanId, keys: picked });
+                            }
+                        }
                         const added = Number(result && result.importedCount) || 0;
                         if (added && typeof hooks.libraryChanged === 'function') hooks.libraryChanged(result);
-                        state.steamAdded += added;
+                        if (state) state.steamAdded += added;
                         if (added) { steamState.textContent = `Added ${added} game${added === 1 ? '' : 's'} from Steam.`; steamState.dataset.tone = 'good'; }
-                        else if (onWindows) { steamState.textContent = 'No new Steam games were found. Steam may not be installed on this computer.'; }
-                        else if (!result || !result.dataRootsFound) { steamState.textContent = 'Steam was not found on this computer.'; }
-                        else if (!result.scannedCount) { steamState.textContent = 'No installed Steam games were found.'; }
+                        else if (found.some(game => !game.inLibrary)) { steamState.textContent = 'No games were added.'; }
+                        else if (!found.length && onWindows) { steamState.textContent = 'No new Steam games were found. Steam may not be installed on this computer.'; }
+                        else if (!found.length && !scan.dataRootsFound) { steamState.textContent = 'Steam was not found on this computer.'; }
+                        else if (!found.length) { steamState.textContent = 'No installed Steam games were found.'; }
                         else { steamState.textContent = 'Your Steam games are already in the library.'; steamState.dataset.tone = 'good'; }
                     } catch (error) { steamState.textContent = 'The scan did not finish. You can try again from the Library page.'; steamState.dataset.tone = 'bad'; }
                     steamButton.disabled = false;
@@ -721,6 +732,7 @@ function installOnboarding({ document, window = document.defaultView, ipc, invok
             const setupIndex = SETUP_STEPS.findIndex(step => step.id === stepId);
             const mode = stepId === 'welcome' ? 'welcome' : stepId === 'done' ? 'done' : 'split';
             root.dataset.mode = mode;
+            skip.hidden = mode !== 'split';   // the first and last screens have their own way out
             tabs.replaceChildren(); nav.replaceChildren();
             tabs.hidden = mode !== 'split'; nav.hidden = mode !== 'split';
             if (mode !== 'split') return;
@@ -780,7 +792,7 @@ function installOnboarding({ document, window = document.defaultView, ipc, invok
         }
 
         function onKey(event) {
-            if (!root) return;
+            if (!root || state.picking) return;   // the game list on top handles its own keys
             if (event.key === 'Escape') {
                 event.preventDefault();
                 const id = order[state.index];

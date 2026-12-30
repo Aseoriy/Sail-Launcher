@@ -2,6 +2,8 @@ const { AccountService, SafeStorageAdapter } = require('./accountService');
 const { ProfileStore, extractProtectedLocalSettings } = require('./profileStore');
 const { serializePortableArtifact } = require('../sync/portableArtifactV3');
 const { CloudSyncBaseStore } = require('./cloudSyncBase');
+const { createFullCovers } = require('./fullCovers');
+const { IMAGE_FOLDER } = require('../runtime/imageLinks');
 const crypto = require('crypto');
 const fs = require('fs-extra');
 const path = require('path');
@@ -53,19 +55,7 @@ async function chooseDirectory(dialog, options) {
     return result.canceled ? null : result.filePaths[0];
 }
 
-// Launch Args for a ROM game: %rom% becomes the ROM's path, and the ROM is added at the end if the template never names it.
-function romArguments(template, romPath) {
-    let argv = parseArgumentString(String(template || ''));
-    argv = argv.length ? argv.map(argument => argument.replace(/%rom%/g, romPath)) : [romPath];
-    if (!argv.some(argument => argument.includes(romPath))) argv.push(romPath);
-    return argv;
-}
-
-function formatLaunchArguments(argv) {
-    return (argv || []).map(value => /[\s"]/.test(value) || !value
-        ? '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1') + '"'
-        : value).join(' ');
-}
+const { formatLaunchArguments, romArguments, savedRom } = require('../security/launchArguments');
 
 function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dialog, validateSteamAppId, onSessionChanged, localOnly = false, nativeSetup = null, assertProfileMutationAllowed = null }) {
     if (typeof authorizeIpcEvent !== 'function') throw new TypeError('Account IPC requires sender authorization.');
@@ -76,7 +66,66 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
     const profileStore = new ProfileStore(app.getPath('userData'), { assertMutationAllowed: assertProfileMutationAllowed });
     // The Sail Cloud revision each game save/config was last synced to on this PC (device-local).
     const cloudSyncBases = localOnly ? null : new CloudSyncBaseStore({ filePath: path.join(app.getPath('userData'), 'cloud-save-sync.json') });
-    const syncTracked = artifactType => artifactType === 'game-save' || artifactType === 'game-config';
+    // Says so when the save folder lies in the Windows environment of the other way to play (Steam's or Sail's own).
+    const withSaveFolderCheck = (gameId, throughSteam, saved) => {
+        const folder = profileStore.saveFolderPath(gameId);
+        const elsewhere = throughSteam ? folder.startsWith(path.join(app.getPath('userData'), 'runtime', 'proton') + path.sep)
+            : /[\\/]steamapps[\\/]compatdata[\\/]\d+[\\/]/.test(folder);
+        return elsewhere ? { ...saved, saveFolderElsewhere: folder } : saved;
+    };
+    const openScope = () => {
+        const { activeProfileId: profileId, activeLibraryId: libraryId, activePresetId: presetId } = profileStore.getState();
+        return { profileId, libraryId, presetId };
+    };
+    const downloadedRevisions = new Map();
+    const cloudArchiveApplied = capabilityId => {
+        const done = downloadedRevisions.get(capabilityId);
+        if (!done) return;
+        downloadedRevisions.delete(capabilityId);
+        cloudSyncBases.set(done.activeProfileId, baseLibrary(done.logicalKey, done.activeLibraryId), done.logicalKey, done.revision, 'download', { allowOlder: true, content: done.content });
+    };
+    // What a launcher copy holds, without its dates and the ids that differ between PCs.
+    const launcherContent = file => {
+        try {
+            const copy = JSON.parse(fs.readFileSync(file, 'utf8')), bare = ({ id, profileId, createdAt, updatedAt, ...rest }) => rest;
+            return crypto.createHash('sha256').update(JSON.stringify([copy.profiles, copy.libraries, copy.presets].map(items => items.map(bare)))).digest('hex');
+        } catch (_) { return ''; }
+    };
+    const syncTracked = artifactType => ['game-save', 'game-config', 'launcher-config'].includes(artifactType);
+    // Every library has its own launcher copy. That of a profile's first library is noted under 'profile', as before there were more.
+    const LAUNCHER_COPY = 'launcher-config:portable';
+    const baseLibrary = (logicalKey, libraryId) => logicalKey === LAUNCHER_COPY
+        && profileStore.getState().profiles.some(profile => profile.libraries[0] && profile.libraries[0].id === libraryId) ? 'profile' : libraryId;
+    const newerCopyError = () => Object.assign(new Error('Sail Cloud has a newer copy of this profile from another PC. Choose which one to use first.'), {
+        code: 'CLOUD_SAVE_CONFLICT'
+    });
+    // Libraries and settings go up next to the launcher copy, so a newer one there means they are newer as well.
+    const useSyncAccount = async () => {
+        if (!cloudSyncBases) return;
+        const account = await accountService.state();
+        if (account && account.signedIn && account.user) cloudSyncBases.useAccount(account.user.id);
+    };
+    const newestRevision = versions => (Array.isArray(versions) ? versions : []).reduce((max, version) => Math.max(max, Number(version.revision) || 0), 0);
+    // The versions of one item in the cloud. When the newest is lower than what this PC last synced, the item was
+    // deleted and started again there, so the old number is dropped; otherwise nothing would ever sync again.
+    const listVersions = async ({ gameId, logicalKey, artifactType }) => {
+        await useSyncAccount();
+        const { activeProfileId, activeLibraryId } = profileStore.getState();
+        const versions = await accountService.listCloudVersions({ profileId: activeProfileId, libraryId: activeLibraryId,
+            gameId, logicalKey, expectedArtifactType: artifactType, controlPlane: profileStore.exportControlPlane() });
+        if (cloudSyncBases && syncTracked(artifactType)) {
+            const newest = newestRevision(versions), base = cloudSyncBases.get(activeProfileId, baseLibrary(logicalKey, activeLibraryId), logicalKey);
+            if (newest && base && base.revision > newest) cloudSyncBases.forget(activeProfileId, baseLibrary(logicalKey, activeLibraryId), logicalKey);
+        }
+        return versions;
+    };
+    const assertLauncherCopyCurrent = async () => {
+        if (!cloudSyncBases) return;
+        const { activeProfileId, activeLibraryId } = profileStore.getState();
+        const newest = newestRevision(await listVersions({ gameId: 'launcher-portable', logicalKey: LAUNCHER_COPY, artifactType: 'launcher-config' }));
+        const base = cloudSyncBases.get(activeProfileId, baseLibrary(LAUNCHER_COPY, activeLibraryId), LAUNCHER_COPY);
+        if (newest > (base ? base.revision : 0)) throw newerCopyError();
+    };
     const pendingExecutionSelections = new Map();
     const executionSelectionTtlMs = 30 * 60 * 1000;
     const maxPendingExecutionSelections = 32;
@@ -387,13 +436,23 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
     }));
     ipcMain.handle('account-alert-admin-state', guarded('account-alert-admin-state', () => accountService.alertAdminState()));
     ipcMain.handle('account-publish-alert', guarded('account-publish-alert', (_event, payload) => accountService.publishAlert(payload)));
+    ipcMain.handle('account-list-alerts', guarded('account-list-alerts', () => accountService.listAlerts()));
+    ipcMain.handle('account-update-alert', guarded('account-update-alert', (_event, payload) => accountService.updateAlert(payload)));
+    ipcMain.handle('account-set-alert-active', guarded('account-set-alert-active', (_event, payload) => accountService.setAlertActive(payload)));
+    ipcMain.handle('account-delete-alert', guarded('account-delete-alert', (_event, payload) => accountService.deleteAlert(payload)));
+    ipcMain.handle('account-delete-update-directive', guarded('account-delete-update-directive', (_event, payload) => accountService.deleteUpdateDirective(payload)));
     ipcMain.handle('account-publish-update-directive', guarded('account-publish-update-directive', (_event, payload) => accountService.publishUpdateDirective(payload)));
     ipcMain.handle('account-list-update-directives', guarded('account-list-update-directives', () => accountService.listUpdateDirectives()));
     ipcMain.handle('account-set-update-directive-active', guarded('account-set-update-directive-active', (_event, payload) => accountService.setUpdateDirectiveActive(payload)));
     ipcMain.handle('account-list-remote', guarded('account-list-remote', () => accountService.listRemoteControlPlane()));
-    ipcMain.handle('account-upsert-remote', guarded('account-upsert-remote', () => {
+    ipcMain.handle('account-upsert-remote', guarded('account-upsert-remote', async (_event, payload) => {
         profileStore.initialize();
-        return accountService.upsertControlPlane(profileStore.exportControlPlane());
+        if (exactPayload(payload || {}, ['replace'], 'Launcher profile sync').replace !== true) await assertLauncherCopyCurrent();
+        const artifact = profileStore.exportControlPlane(), open = openScope();
+        return Promise.resolve(accountService.upsertControlPlane(artifact, open)).then(result => {
+            profileStore.noteUploaded({ libraries: artifact.libraries.filter(library => library.id === open.libraryId) });
+            return result;
+        });
     }));
     ipcMain.handle('account-delete-remote-profile', guarded('account-delete-remote-profile', (_event, payload) => accountService.deleteRemoteProfile(
         payload && payload.profileId,
@@ -404,6 +463,18 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         return selected ? accountService.uploadAvatar(selected) : { canceled: true };
     }));
     ipcMain.handle('account-cloud-storage-status', guarded('account-cloud-storage-status', () => accountService.storageStatus()));
+    // Covers in full quality (fullCovers.js), always of the profile that is open. The page says which one it means.
+    const fullCovers = createFullCovers({ accountService, folder: () => path.join(app.getPath('userData'), IMAGE_FOLDER) });
+    ipcMain.handle('account-cloud-covers', guarded('account-cloud-covers', async (_event, payload) => {
+        const input = exactPayload(payload, ['action', 'profileId', 'key', 'bytes', 'used'], 'Cover sync');
+        const { activeProfileId } = profileStore.getState();
+        if (input.profileId !== activeProfileId) throw new Error('Another profile is open now.');
+        if (input.action === 'list') return fullCovers.list(activeProfileId);
+        if (input.action === 'download') return fullCovers.download(activeProfileId, input.key);
+        if (input.action === 'upload' && ArrayBuffer.isView(input.bytes)) return fullCovers.upload(activeProfileId, input.key, input.bytes);
+        if (input.action === 'clean' && Array.isArray(input.used)) return fullCovers.clean(activeProfileId, input.used);
+        throw new Error('That cover request is not known.');
+    }));
     ipcMain.handle('account-cloud-list-files', guarded('account-cloud-list-files', () => accountService.listCloudFiles()));
     ipcMain.handle('account-cloud-delete-file', guarded('account-cloud-delete-file', (_event, payload) => accountService.deleteCloudFile(
         payload && payload.artifactId
@@ -412,7 +483,7 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         const input = exactPayload(payload, [
             'capabilityId', 'expectedRevision', 'gameId',
             'configEntryId', 'artifactType', 'logicalKey', 'expectedRemoteRevision',
-            'maxVersions', 'contentType'
+            'maxVersions', 'contentType', 'replace'
         ], 'Sail Cloud upload');
         const gameId = String(input.gameId || '');
         const artifactType = String(input.artifactType || '');
@@ -439,34 +510,54 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         });
         const { activeProfileId, activeLibraryId } = profileStore.getState();
         const tracked = syncTracked(artifactType) && !!cloudSyncBases;
-        const base = tracked ? cloudSyncBases.get(activeProfileId, activeLibraryId, logicalKey) : null;
+        if (tracked) await useSyncAccount();
+        const base = tracked ? cloudSyncBases.get(activeProfileId, baseLibrary(logicalKey, activeLibraryId), logicalKey) : null;
+        const replaceLauncherCopy = validPortable && input.replace === true;
         // Without an explicit revision (the user chose "upload this PC's save"), Sail Cloud must still
-        // be at the revision this PC last synced. A PC that never synced this save uploads as before.
-        const expectedRemoteRevision = input.expectedRemoteRevision !== undefined
+        // be at the revision this PC last synced. A PC that never synced this save may only upload the first
+        // version: when there already is one, the person chooses which save to keep.
+        // A choice made about an older version is out of date once this PC itself synced a newer one.
+        const outdatedChoice = !!base && input.expectedRemoteRevision > 0 && input.expectedRemoteRevision < base.revision;
+        const expectedRemoteRevision = replaceLauncherCopy ? undefined : input.expectedRemoteRevision !== undefined && !outdatedChoice
             ? input.expectedRemoteRevision
-            : base ? base.revision : undefined;
+            : base ? base.revision : tracked && artifactType !== 'game-config' ? 0 : undefined;
         if (expectedRemoteRevision !== undefined && (!Number.isSafeInteger(expectedRemoteRevision) || expectedRemoteRevision < 0)) {
             throw new Error('The expected cloud revision is invalid.');
         }
+        const content = validPortable ? launcherContent(resolved.details.targetPath) : '';
         try {
-            const uploaded = await accountService.uploadCloudFile({
+            const upload = expected => accountService.uploadCloudFile({
+                ...(content && base && base.content === content && !replaceLauncherCopy ? { unchangedSince: base.revision } : {}),
                 profileId: activeProfileId,
                 libraryId: activeLibraryId,
                 gameId: gameId === 'launcher-portable' ? null : gameId,
                 configEntryId: configEntryId || null,
                 artifactType,
                 logicalKey,
-                expectedRevision: expectedRemoteRevision,
+                expectedRevision: expected,
                 maxVersions: input.maxVersions,
                 contentType: input.contentType,
                 filePath: resolved.details.targetPath,
-                controlPlane: profileStore.exportControlPlane()
+                controlPlane: profileStore.exportControlPlane(),
+                open: openScope()
             });
+            let uploaded;
+            try { uploaded = await upload(expectedRemoteRevision); }
+            catch (error) {
+                if (!base || !error || error.code !== 'REVISION_CONFLICT') throw error;
+                // Deleted in the cloud since: this PC's number is from the old file. Start again with the first version,
+                // or with the version the person just chose to replace. Anything else there still asks.
+                const newest = await listVersions({ gameId: scope.gameId, logicalKey, artifactType }).then(newestRevision, () => Infinity);
+                if (newest >= base.revision) throw error;
+                cloudSyncBases.forget(activeProfileId, baseLibrary(logicalKey, activeLibraryId), logicalKey);
+                uploaded = await upload(input.expectedRemoteRevision || 0);
+            }
             const revision = Number(uploaded && uploaded.revision);
-            if (tracked && Number.isSafeInteger(revision) && revision > 0) cloudSyncBases.set(activeProfileId, activeLibraryId, logicalKey, revision, 'upload');
+            if (tracked && Number.isSafeInteger(revision) && revision > 0) cloudSyncBases.set(activeProfileId, baseLibrary(logicalKey, activeLibraryId), logicalKey, revision, 'upload', { allowOlder: true, content });
             return uploaded;
         } catch (error) {
             if (tracked && error && error.code === 'REVISION_CONFLICT') {
+                if (validPortable) throw newerCopyError();
                 throw Object.assign(new Error('This save changed in Sail Cloud on another device since this PC last synced it.'), {
                     code: 'CLOUD_SAVE_CONFLICT'
                 });
@@ -479,13 +570,7 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
     ipcMain.handle('account-cloud-list-versions', guarded('account-cloud-list-versions', (_event, payload) => {
         const input = exactPayload(payload, ['gameId', 'logicalKey'], 'Sail Cloud versions');
         const { gameId, logicalKey, artifactType } = validateCloudScope(input.gameId, input.logicalKey);
-        return accountService.listCloudVersions({
-            profileId: profileStore.getState().activeProfileId,
-            libraryId: profileStore.getState().activeLibraryId,
-            gameId,
-            logicalKey,
-            expectedArtifactType: artifactType
-        });
+        return listVersions({ gameId, logicalKey, artifactType });
     }));
     ipcMain.handle('account-cloud-download-file', guarded('account-cloud-download-file', async (_event, payload) => {
         const input = exactPayload(payload, [
@@ -509,6 +594,7 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
             artifactId: input.artifactId,
             logicalKey: scope.logicalKey,
             expectedArtifactType: scope.artifactType,
+            controlPlane: profileStore.exportControlPlane(),
             revision: input.revision,
             destinationPath: resolved.details.targetPath
         });
@@ -520,12 +606,15 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
             let revision = Number(result && result.revision);
             if (input.revision !== undefined) {
                 try {
-                    const versions = await accountService.listCloudVersions({ profileId: activeProfileId, libraryId: activeLibraryId,
-                        gameId: scope.gameId, logicalKey: scope.logicalKey, expectedArtifactType: scope.artifactType });
-                    for (const version of Array.isArray(versions) ? versions : []) revision = Math.max(revision || 0, Number(version.revision) || 0);
+                    revision = Math.max(revision || 0, newestRevision(await listVersions(scope)));
                 } catch (_) {}
             }
-            if (Number.isSafeInteger(revision) && revision > 0) cloudSyncBases.set(activeProfileId, activeLibraryId, scope.logicalKey, revision, 'download', { allowOlder: true });
+            if (Number.isSafeInteger(revision) && revision > 0) {
+                // It counts as synced only once it is unpacked into the game's folder (cloudArchiveApplied).
+                if (downloadedRevisions.size >= 100) downloadedRevisions.delete(downloadedRevisions.keys().next().value);
+                downloadedRevisions.set(transfer.capabilityId, { activeProfileId, activeLibraryId, logicalKey: scope.logicalKey, revision,
+                    fileRevision: Number(input.revision) || revision, content: scope.gameId === 'launcher-portable' ? launcherContent(resolved.details.targetPath) : '' });
+            }
         }
         return { result, transfer };
     }));
@@ -534,20 +623,29 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
     ipcMain.handle('account-cloud-sync-bases', guarded('account-cloud-sync-bases', () => {
         if (!cloudSyncBases) return {};
         const { activeProfileId, activeLibraryId } = profileStore.getState();
-        return cloudSyncBases.forLibrary(activeProfileId, activeLibraryId);
+        const launcherCopy = cloudSyncBases.get(activeProfileId, baseLibrary(LAUNCHER_COPY, activeLibraryId), LAUNCHER_COPY);
+        return { ...cloudSyncBases.forLibrary(activeProfileId, activeLibraryId), ...(launcherCopy ? { [LAUNCHER_COPY]: launcherCopy } : {}) };
+    }));
+    // The person keeps this PC's launcher copy although Sail Cloud has this newer one: the next upload may replace it.
+    ipcMain.handle('account-cloud-keep-this-pc', guarded('account-cloud-keep-this-pc', (_event, payload) => {
+        const { revision } = exactPayload(payload, ['revision'], 'Sail Cloud choice');
+        if (!Number.isSafeInteger(revision) || revision < 1) throw new Error('The cloud revision is invalid.');
+        if (!cloudSyncBases) return null;
+        const { activeProfileId, activeLibraryId } = profileStore.getState();
+        const seen = [...downloadedRevisions.values()].find(item => item.activeProfileId === activeProfileId && item.activeLibraryId === activeLibraryId
+            && item.logicalKey === LAUNCHER_COPY && item.fileRevision === revision);
+        return cloudSyncBases.set(activeProfileId, baseLibrary(LAUNCHER_COPY, activeLibraryId), LAUNCHER_COPY, revision, 'adopted', { allowOlder: true, content: seen ? seen.content : '' });
     }));
     // A PC from before 6.1.0 has no base yet. When the before-launch check finds this PC's save
     // already current with Sail Cloud, it adopts the newest cloud revision once (main looks it up).
     ipcMain.handle('account-cloud-adopt-sync-base', guarded('account-cloud-adopt-sync-base', async (_event, payload) => {
         const input = exactPayload(payload, ['gameId', 'logicalKey'], 'Sail Cloud sync state');
         const scope = validateCloudScope(input.gameId, input.logicalKey);
-        if (!syncTracked(scope.artifactType) || !cloudSyncBases) return null;
+        if (!syncTracked(scope.artifactType) || scope.logicalKey === LAUNCHER_COPY || !cloudSyncBases) return null;
         const { activeProfileId, activeLibraryId } = profileStore.getState();
         const existing = cloudSyncBases.get(activeProfileId, activeLibraryId, scope.logicalKey);
         if (existing) return existing;
-        const versions = await accountService.listCloudVersions({ profileId: activeProfileId, libraryId: activeLibraryId,
-            gameId: scope.gameId, logicalKey: scope.logicalKey, expectedArtifactType: scope.artifactType });
-        const newest = (Array.isArray(versions) ? versions : []).reduce((max, version) => Math.max(max, Number(version.revision) || 0), 0);
+        const newest = newestRevision(await listVersions(scope));
         return newest > 0 ? cloudSyncBases.set(activeProfileId, activeLibraryId, scope.logicalKey, newest, 'adopted') : null;
     }));
     ipcMain.handle('account-cloud-link-start', guarded('account-cloud-link-start', (_event, provider) => accountService.startCloudOAuth(provider)));
@@ -578,6 +676,10 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         // Unless asked to wipe it, a removed game keeps its playtime, achievements and settings so adding it again brings them back.
         return withProtectedSettings(profileStore.removeGameFromActiveLibrary(input.gameId, { keepSailData: input.keepSailData !== false }));
     }));
+    ipcMain.handle('profiles-find-removed-game', profileGuarded('profiles-find-removed-game', (_event, payload) =>
+        profileStore.findRemovedGame(exactPayload(payload, ['name', 'steamAppId', 'epicId', 'gogId'], 'Removed game'))));
+    ipcMain.handle('profiles-restore-removed-game', profileGuarded('profiles-restore-removed-game', (_event, payload) =>
+        withProtectedSettings(profileStore.restoreRemovedGame(exactPayload(payload, ['gameId'], 'Removed game').gameId))));
     ipcMain.handle('profiles-clear-protected-settings', profileGuarded('profiles-clear-protected-settings', () => clearProtectedSettings()));
     ipcMain.handle('profiles-export-control-plane', profileGuarded('profiles-export-control-plane', () => profileStore.exportControlPlane()));
     ipcMain.handle('profiles-merge-control-plane', profileGuarded('profiles-merge-control-plane', (_event, payload) => withProtectedSettings(
@@ -640,8 +742,20 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         const destination = transferPath('.json');
         return profileStore.createLauncherTransferCapability(destination, 'transfer-write');
     }));
+    ipcMain.handle('profiles-compare-portable-transfer', profileGuarded('profiles-compare-portable-transfer', (_event, payload) => {
+        const input = exactPayload(payload, ['capabilityId', 'expectedRevision'], 'Portable transfer comparison');
+        const resolved = profileStore.resolveTransferCapability({
+            capabilityId: input.capabilityId, expectedRevision: input.expectedRevision, gameId: 'launcher-portable', operation: 'transfer-read'
+        }, { keep: true });
+        const stat = fs.statSync(resolved.details.targetPath);
+        if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new Error('Portable artifact is too large.');
+        return profileStore.comparePortable(fs.readFileSync(resolved.details.targetPath));
+    }));
+    ipcMain.handle('profiles-cloud-import-backups', profileGuarded('profiles-cloud-import-backups', () => profileStore.describeCloudImportBackups()));
+    ipcMain.handle('profiles-restore-cloud-import-backup', profileGuarded('profiles-restore-cloud-import-backup', (_event, payload) => withProtectedSettings(
+        profileStore.restoreCloudImportBackup(exactPayload(payload, ['id'], 'Earlier copy').id))));
     ipcMain.handle('profiles-import-portable-transfer', profileGuarded('profiles-import-portable-transfer', (_event, payload) => {
-        const input = exactPayload(payload, ['capabilityId', 'expectedRevision'], 'Portable transfer import');
+        const input = exactPayload(payload, ['capabilityId', 'expectedRevision', 'exact', 'otherLibrary'], 'Portable transfer import');
         const resolved = profileStore.resolveTransferCapability({
             capabilityId: input.capabilityId,
             expectedRevision: input.expectedRevision,
@@ -651,7 +765,9 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         try {
             const stat = fs.statSync(resolved.details.targetPath);
             if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new Error('Portable artifact is too large.');
-            return withProtectedSettings(profileStore.importActivePortable(fs.readFileSync(resolved.details.targetPath)));
+            const imported = profileStore.importActivePortable(fs.readFileSync(resolved.details.targetPath), input.exact === true ? { exact: true, otherLibrary: input.otherLibrary === true } : { fromCloud: true });
+            cloudArchiveApplied(input.capabilityId);
+            return withProtectedSettings(imported);
         } finally {
             try { fs.unlinkSync(resolved.details.targetPath); } catch (_) {}
         }
@@ -712,7 +828,7 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         if (nativeSetup && purpose !== 'base') throw executionSelectionError('Native process-name tracking is unavailable; the supervisor owns the selected game session.');
         let selectedPath = await chooseFile(dialog, {
             title: purpose === 'tracking' ? 'Choose a process tracking executable' : 'Choose this game’s local executable',
-            ...pickerStart(input.defaultPath),
+            ...(nativeSetup && input.gameId && !input.defaultPath ? await steamGamePickerStart(profileStore.activeGameMetadata(input.gameId).steamAppId) : pickerStart(input.defaultPath)),
             ...(nativeSetup ? {} : { filters: [{ name: purpose === 'tracking' ? 'Executables' : 'Executables and shortcuts', extensions: purpose === 'tracking' ? ['exe'] : ['exe', 'lnk', 'bat', 'cmd'] }] })
         });
         if (!selectedPath) return { canceled: true };
@@ -1013,22 +1129,30 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
             const native = require('../runtime/native/protocol');
             // A ROM game is an emulator plus the ROM picked here; its Launch Args template is the one text option allowed.
             const romSetup = input.requestRom === true && !!input.baseSelectionId;
-            if (Object.entries(input).some(([key, value]) => (key.startsWith('request') && !(romSetup && key === 'requestRom')
-                || key === 'useSteamInstallation' || key === 'argumentProposal' && !romSetup) && value)) {
+            // Other options for the ROM that is set up already: no picker, the emulator and the ROM stay.
+            const romOptions = input.requestRom === true && !input.baseSelectionId && !!savedRom(profileStore.localExecutionSetup(input.gameId).details.argv);
+            if (Object.entries(input).some(([key, value]) => (key.startsWith('request') && !((romSetup || romOptions) && key === 'requestRom')
+                || key === 'useSteamInstallation' || key === 'argumentProposal' && !romSetup && !romOptions) && value)) {
                 throw new Error('Native setup requires literal argument arrays. Steam, scripts, companion, elevation, priority and process-name tracking are unavailable.');
             }
             const saved = profileStore.localExecutionSetup(input.gameId);
-            native.assertNativeOptions(saved.details); native.assertNativeOptions(saved.proposals);
-            let argv = native.validateArgv(input.argv || []);
+            // Played through Steam until now: that has no program, folder or arguments to carry over, so it is a first setup.
+            const leavesSteam = !!saved.details.steamAppId && !saved.details.executablePath;
+            if (!leavesSteam) { native.assertNativeOptions(saved.details); native.assertNativeOptions(saved.proposals); }
+            let argv = native.validateArgv(input.argv || !leavesSteam && saved.details.argv || []);
             let approved = null;
-            let keptWorkingDirectory = '';
+            let keptWorkingDirectory = '', programFolder = false;
             const reference = profileStore.authorityStatus(input.gameId).execution;
-            if (reference.state === 'active' && input.baseSelectionId && !input.workingDirectorySelectionId) {
+            const hasSetup = reference.state === 'active' && !leavesSteam;
+            if (hasSetup && input.baseSelectionId && !input.workingDirectorySelectionId) {
                 // A newly chosen executable replaces the old one, which may no longer match (a restored or updated
                 // game). Only the working folder carries over, and it is checked against its own approval.
-                const kept = native.validateWorkingDirectory(saved.details.workingDirectory, { ...nativeSetup, expected: saved.details.workingDirectoryIdentity });
-                keptWorkingDirectory = kept.realPath;
-            } else if (reference.state === 'active' && !(input.baseSelectionId && input.workingDirectorySelectionId)) {
+                // A folder that was just the old program's own, or that is gone, does not belong to the new program.
+                const folder = saved.details.workingDirectory;
+                if (folder && folder !== path.dirname(saved.details.executablePath || '') && fs.existsSync(folder)) {
+                    keptWorkingDirectory = native.validateWorkingDirectory(folder, { ...nativeSetup, expected: saved.details.workingDirectoryIdentity }).realPath;
+                } else programFolder = true;
+            } else if (hasSetup && !(input.baseSelectionId && input.workingDirectorySelectionId)) {
                 approved = profileStore.resolveExecutionCapability({ gameId: input.gameId, capabilityId: reference.capabilityId,
                     expectedRevision: reference.revision, operation: 'launch' }, { consume: false }).details;
                 require('../runtime/proton/executable').selectLocalExecutable(approved.executablePath, { ...nativeSetup, expected: approved.executableIdentity });
@@ -1047,6 +1171,19 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
                 const runtime = nativeSetup.protonManager.runtime(input.runtimeId);
                 linuxRuntime = { backend: require('../runtime/proton/wine').runtimeBackend(runtime), runtimeId: runtime.id, dllOverrides: require('../runtime/proton/environment').validateDllOverrides(input.dllOverrides) };
             } else if (input.runtimeId || input.dllOverrides) throw new Error('Proton and Wine DLL overrides apply only to a Windows executable.');
+            if (leavesSteam && !argv.length && !input.dllOverrides) {
+                // Back to the program it had before Steam: its arguments and DLL overrides come back too.
+                const before = profileStore.previousProgramSetup(input.gameId);
+                if (before && before.executablePath === executable.realPath) {
+                    argv = native.validateArgv(before.argv || []);
+                    if (linuxRuntime && before.linuxRuntime?.dllOverrides) linuxRuntime.dllOverrides = require('../runtime/proton/environment').validateDllOverrides(before.linuxRuntime.dllOverrides);
+                }
+            }
+            if (romOptions) {
+                const rom = approved && savedRom(approved.argv);
+                if (!rom) throw new Error('Choose the emulator again to set up this ROM.');
+                argv = native.validateArgv(romArguments(input.argumentProposal || '"%rom%"', rom));
+            }
             let romFolder = '';
             if (romSetup) {
                 if (linuxRuntime) throw new Error('Choose a Linux emulator for this ROM. Windows emulators through Proton are not supported yet.');
@@ -1062,9 +1199,9 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
             }
             const workingDirectory = input.workingDirectorySelectionId
                 ? consumeExecutionSelection(event, input.workingDirectorySelectionId, { purpose: 'working-directory', gameId: input.gameId })
-                : approved?.workingDirectory || keptWorkingDirectory || romFolder || (linuxRuntime ? path.dirname(executable.realPath)
+                : approved?.workingDirectory || keptWorkingDirectory || romFolder || (linuxRuntime || programFolder ? path.dirname(executable.realPath)
                     : await chooseDirectory(dialog, { title: 'Approve this native game’s working directory' }));
-            if (linuxRuntime && !approved && !keptWorkingDirectory && !input.workingDirectorySelectionId) {
+            if (linuxRuntime && !approved && !keptWorkingDirectory && !programFolder && !input.workingDirectorySelectionId) {
                 const decision = await dialog.showMessageBox({ type: 'question', buttons: ['Save launch setup', 'Cancel'], defaultId: 0, cancelId: 1,
                     message: 'Save this Windows game’s launch setup?', detail: `Executable: ${executable.realPath}\nWorking folder: ${workingDirectory}\nYou can change the working folder in Manage Game.` });
                 if (decision.response !== 0) return { canceled: true };
@@ -1077,7 +1214,7 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
             native.validateWorkingDirectory(cwd.realPath, { ...nativeSetup, expected: cwd });
             const currentScope = profileStore.authorityScope(input.gameId);
             if (currentScope.profileId !== metadata.profileId || currentScope.libraryId !== metadata.libraryId) throw executionSelectionError('The active profile or library changed while saving setup. Open the game again.');
-            return profileStore.createExecutionCapability(input.gameId, { executablePath: executable.realPath, argv, workingDirectory: cwd.realPath, ...(linuxRuntime ? { linuxRuntime } : {}) });
+            return withSaveFolderCheck(input.gameId, false, profileStore.createExecutionCapability(input.gameId, { executablePath: executable.realPath, argv, workingDirectory: cwd.realPath, ...(linuxRuntime ? { linuxRuntime } : {}) }));
         }
         const currentReference = input.capabilityId || input.expectedRevision !== undefined ? {
             gameId: input.gameId, capabilityId: input.capabilityId,
@@ -1111,7 +1248,7 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
             ? formatLaunchArguments(current.argv) : String(input.argumentProposal || '');
         let argv = current && argumentProposal === formatLaunchArguments(current.argv)
             ? current.argv : parseArgumentString(argumentProposal);
-        if (input.requestRom && !current) argv = romArguments(argumentProposal, romPath);
+        if (input.requestRom) argv = romArguments(argumentProposal, current ? savedRom(current.argv) : romPath);
         const scriptFilters = [{ name: 'Local scripts', extensions: ['ps1', 'bat', 'cmd', 'exe'] }];
         const preLaunchScript = input.requestPreLaunchScript ? await chooseFile(dialog, { title: 'Approve a pre-launch script', filters: scriptFilters }) : current && current.preLaunchScript || '';
         if (input.requestPreLaunchScript && !preLaunchScript) return { canceled: true };
@@ -1142,11 +1279,11 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         if (typeof validateSteamAppId !== 'function' || !await validateSteamAppId(steamAppId)) {
             throw new Error('That Steam game is not installed in a locally detected Steam library.');
         }
-        return profileStore.createExecutionCapability(input.gameId, {
+        return withSaveFolderCheck(input.gameId, true, profileStore.createExecutionCapability(input.gameId, {
             executablePath: '', argv: [], workingDirectory: '', preLaunchScript: '',
             postLaunchScript: '', companionPath: '', runAsAdmin: false,
             highPriority: false, playDetectionPath: '', steamAppId
-        });
+        }));
     }));
     ipcMain.handle('authority-review-execution', guarded('authority-review-execution', async (_event, payload) => {
         const input = exactPayload(payload, ['gameId', 'capabilityId', 'expectedRevision', 'component'], 'Execution review');
@@ -1239,6 +1376,12 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
                 ? await chooseFile(dialog, { title: 'Choose the local configuration file' })
                 : await chooseDirectory(dialog, { title: input.kind === 'save' ? 'Choose the local save folder' : 'Choose the local configuration folder', ...pickerStart(input.defaultPath) });
         if (!selectedPath) return { canceled: true };
+        if (input.kind === 'save' && cloudSyncBases) {
+            // Another folder holds another save, so what was synced before says nothing about it.
+            const { activeProfileId, activeLibraryId } = profileStore.getState();
+            const before = profileStore.saveFolderPath(input.gameId);
+            if (before && path.resolve(before) !== path.resolve(selectedPath)) cloudSyncBases.forget(activeProfileId, activeLibraryId, `game-save:${input.gameId}`);
+        }
         return profileStore.createFilesystemCapability(input.gameId, input.kind, selectedPath, input.entryId || '');
     }));
     ipcMain.handle('authority-configure-tracking', guarded('authority-configure-tracking', async (event, payload) => {
@@ -1278,7 +1421,7 @@ function registerAccountIpc({ app, ipcMain, safeStorage, authorizeIpcEvent, dial
         return profileStore.reviewPendingFilesystem(input, selectedPath);
     }));
 
-    return { accountService, profileStore, offerSaveSelection };
+    return { accountService, profileStore, offerSaveSelection, cloudArchiveApplied };
 }
 
 module.exports = { registerAccountIpc };

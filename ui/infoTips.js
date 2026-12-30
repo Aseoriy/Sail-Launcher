@@ -11,7 +11,7 @@
     // label: where the button goes. after: what the explanation opens under (the row of the label when left out).
     const TIPS = [
         { label: '#linuxArchiveTitle', after: '#linuxArchiveTitle',
-            text: 'Linux supports direct HTTPS transfers, ZIP, RAR, and 7z archives. For browser verification or torrents, download separately, then import the archive. Setup uses this game’s Proton environment.' },
+            text: 'Linux supports direct HTTPS transfers, torrents, and ZIP, RAR and 7z archives. For browser verification, download separately, then import the archive. Setup uses this game’s Proton environment.' },
         { label: 'label[for="dlInstallDirInput"]', after: '.dl-set-row:has(#dlInstallDirInput)', place: 'download-root',
             text: 'This is the folder Sail downloads and installs games into. Each game gets its own folder inside it.' },
         { label: '.dl-set-toggle:has(#dlSkipRedistToggle) > span', after: '.dl-set-toggle:has(#dlSkipRedistToggle) + .dl-set-note',

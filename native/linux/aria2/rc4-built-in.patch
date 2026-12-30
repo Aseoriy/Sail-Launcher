@@ -1,0 +1,122 @@
+diff -ru a/src/LibsslARC4Encryptor.cc b/src/LibsslARC4Encryptor.cc
+--- a/src/LibsslARC4Encryptor.cc	2023-11-15 04:49:41.000000000 -0500
++++ b/src/LibsslARC4Encryptor.cc	2026-12-28 11:05:50.996720479 -0500
+@@ -34,17 +34,17 @@
+ /* copyright --> */
+ #include "LibsslARC4Encryptor.h"
+ 
+-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
++#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+ #  include <cassert>
+ 
+ #  include <openssl/core_names.h>
+ 
+ #  include "DlAbortEx.h"
+-#endif // OPENSSL_VERSION_NUMBER >= 0x30000000L
++#endif // OPENSSL_VERSION_NUMBER >= 0x40000000L
+ 
+ namespace aria2 {
+ 
+-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
++#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+ ARC4Encryptor::ARC4Encryptor() : ctx_{nullptr} {}
+ 
+ ARC4Encryptor::~ARC4Encryptor()
+@@ -53,15 +53,15 @@
+     EVP_CIPHER_CTX_free(ctx_);
+   }
+ }
+-#else  // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
++#else  // !(OPENSSL_VERSION_NUMBER >= 0x40000000L)
+ ARC4Encryptor::ARC4Encryptor() {}
+ 
+ ARC4Encryptor::~ARC4Encryptor() = default;
+-#endif // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
++#endif // !(OPENSSL_VERSION_NUMBER >= 0x40000000L)
+ 
+ void ARC4Encryptor::init(const unsigned char* key, size_t keyLength)
+ {
+-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
++#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+   if (ctx_) {
+     EVP_CIPHER_CTX_free(ctx_);
+   }
+@@ -80,15 +80,15 @@
+   if (EVP_EncryptInit_ex2(ctx_, nullptr, key, nullptr, nullptr) != 1) {
+     throw DL_ABORT_EX("Failed to set key to RC4 cipher");
+   }
+-#else  // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
++#else  // !(OPENSSL_VERSION_NUMBER >= 0x40000000L)
+   RC4_set_key(&key_, keyLength, key);
+-#endif // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
++#endif // !(OPENSSL_VERSION_NUMBER >= 0x40000000L)
+ }
+ 
+ void ARC4Encryptor::encrypt(size_t len, unsigned char* out,
+                             const unsigned char* in)
+ {
+-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
++#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+   int outlen;
+ 
+   if (EVP_EncryptUpdate(ctx_, out, &outlen, in, len) != 1) {
+@@ -96,9 +96,9 @@
+   }
+ 
+   assert(static_cast<size_t>(outlen) == len);
+-#else  // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
++#else  // !(OPENSSL_VERSION_NUMBER >= 0x40000000L)
+   RC4(&key_, len, in, out);
+-#endif // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
++#endif // !(OPENSSL_VERSION_NUMBER >= 0x40000000L)
+ }
+ 
+ } // namespace aria2
+diff -ru a/src/LibsslARC4Encryptor.h b/src/LibsslARC4Encryptor.h
+--- a/src/LibsslARC4Encryptor.h	2023-11-15 04:49:41.000000000 -0500
++++ b/src/LibsslARC4Encryptor.h	2026-12-28 11:05:50.996773605 -0500
+@@ -40,21 +40,21 @@
+ #include <cstdlib>
+ 
+ #include <openssl/opensslv.h>
+-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
++#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+ #  include <openssl/evp.h>
+-#else // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
++#else // !(OPENSSL_VERSION_NUMBER >= 0x40000000L)
+ #  include <openssl/rc4.h>
+-#endif // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
++#endif // !(OPENSSL_VERSION_NUMBER >= 0x40000000L)
+ 
+ namespace aria2 {
+ 
+ class ARC4Encryptor {
+ private:
+-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
++#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+   EVP_CIPHER_CTX* ctx_;
+-#else  // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
++#else  // !(OPENSSL_VERSION_NUMBER >= 0x40000000L)
+   RC4_KEY key_;
+-#endif // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
++#endif // !(OPENSSL_VERSION_NUMBER >= 0x40000000L)
+ 
+ public:
+   ARC4Encryptor();
+diff -ru a/src/Platform.cc b/src/Platform.cc
+--- a/src/Platform.cc	2023-11-15 04:49:41.000000000 -0500
++++ b/src/Platform.cc	2026-12-28 11:05:51.002534866 -0500
+@@ -119,11 +119,8 @@
+ 
+ #ifdef HAVE_OPENSSL
+ #  if OPENSSL_VERSION_NUMBER >= 0x30000000L
+-  // RC4 is in the legacy provider.
+-  legacy_provider_ = OSSL_PROVIDER_load(nullptr, "legacy");
+-  if (!legacy_provider_) {
+-    throw DL_ABORT_EX("OSSL_PROVIDER_load 'legacy' failed.");
+-  }
++  // Sail: the legacy provider is a file that other systems keep elsewhere or do
++  // not have. RC4 is called directly instead (LibsslARC4Encryptor).
+ 
+   default_provider_ = OSSL_PROVIDER_load(nullptr, "default");
+   if (!default_provider_) {

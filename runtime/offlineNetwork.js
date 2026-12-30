@@ -20,6 +20,7 @@ function installOfflineNodeNetwork() {
     }
     require('node:net').Socket.prototype.connect = () => { throw blocked('socket.connect'); };
     require('node:tls').connect = () => { throw blocked('tls.connect'); };
+    require('node:dgram').createSocket = () => { throw blocked('dgram.createSocket'); };
     const dns = require('node:dns');
     for (const key of Object.keys(dns)) {
         if (key === 'lookup' || key.startsWith('resolve')) dns[key] = () => { throw blocked(`dns.${key}`); };

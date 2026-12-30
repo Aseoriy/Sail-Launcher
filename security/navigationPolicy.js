@@ -23,6 +23,15 @@ function parseExternalWebUrl(rawUrl) {
     }
 }
 
+// Themes and plugins are installed only from Sail Hub itself: a plugin can do anything on the PC.
+function isSailHubFileUrl(rawUrl) {
+    const safe = parseExternalWebUrl(rawUrl);
+    if (!safe) return false;
+    const url = new URL(safe);
+    return url.protocol === 'https:' && !url.port
+        && (/(?:^|\.)sailhub\.fyi$/.test(url.hostname) || url.hostname === 'vglpzpffejwgttlqrums.supabase.co');
+}
+
 function openExternalWebUrl(shell, rawUrl) {
     const safeUrl = parseExternalWebUrl(rawUrl);
     if (!safeUrl) return false;
@@ -81,7 +90,7 @@ function isSailLauncherInstallUrl(rawUrl) {
         || (parsed.pathname && parsed.pathname !== '/')) return false;
     const keys = [...parsed.searchParams.keys()];
     if (keys.length !== 1 || keys[0] !== 'url') return false;
-    return parseExternalWebUrl(parsed.searchParams.get('url')) !== null;
+    return isSailHubFileUrl(parsed.searchParams.get('url'));
 }
 
 function installGuestNavigationPolicy(guestContents, { shell, onSailLauncherProtocol }) {
@@ -149,7 +158,7 @@ function installIsolatedRemoteNavigationPolicy(webContents, { shell }) {
     });
 }
 
-module.exports = {
+module.exports = { isSailHubFileUrl,
     ALLOWED_GUEST_PARTITIONS,
     SOURCES_PARTITION,
     STORE_PARTITION,

@@ -1,6 +1,7 @@
 'use strict';
 
 const { parentPort, workerData } = require('node:worker_threads');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -186,6 +187,91 @@ function cleanRepackSource(dir, keepDir) {
     }
 }
 
+function md5OfFile(file, onRead = null) {
+    const hash = crypto.createHash('md5');
+    const buffer = Buffer.alloc(4 * 1024 * 1024);
+    const fd = fs.openSync(file, 'r');
+    try {
+        for (let read; (read = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0;) {
+            hash.update(buffer.subarray(0, read));
+            if (onRead) onRead(read);
+        }
+    } finally { fs.closeSync(fd); }
+    return hash.digest('hex');
+}
+
+// FitGirl repacks come with a checksum list (MD5\fitgirl-bins.md5). Compares the files next to setup.exe
+// with it. Optional and language files that are not there were left out on purpose.
+function verifyRepack(dir) {
+    const lists = [];
+    for (const folder of [dir, path.join(dir, 'MD5')]) {
+        let names;
+        try { names = fs.readdirSync(folder); } catch (_) { continue; }
+        lists.push(...names.filter(name => /\.md5$/i.test(name)).map(name => path.join(folder, name)));
+    }
+    const damaged = [];
+    let checked = 0;
+    for (const list of new Set(lists)) {
+        for (const line of fs.readFileSync(list, 'utf8').split(/\r?\n/)) {
+            const match = line.match(/^\s*([0-9a-f]{32})\s+\*?(?:\.{1,2}[\\/])?([^\\/:*?"<>|]+?)\s*$/i);
+            if (!match) continue;
+            const [, expected, name] = match;
+            const file = path.join(dir, name);
+            if (!fs.existsSync(file)) {
+                if (!/^fg-(?:optional|selective)/i.test(name)) damaged.push(name);
+                continue;
+            }
+            checked++;
+            let actual = '';
+            try { actual = md5OfFile(file); } catch (_) {}
+            if (actual !== expected.toLowerCase()) damaged.push(name);
+        }
+    }
+    return { checked, damaged: [...new Set(damaged)] };
+}
+
+// An installed FitGirl game carries a list of its files (_Redist\fitgirl.md5), which the repack hands to
+// QuickSFV. Compares the game with it. gentle leaves the PC room to breathe, as the install itself did.
+function verifyInstall(dir, { gentle = false, onProgress = () => {} } = {}) {
+    const root = path.resolve(dir) + path.sep;
+    const files = [];
+    const missing = [];
+    let names = [];
+    const folder = path.join(dir, '_Redist');
+    try { names = fs.readdirSync(folder).filter(name => /\.md5$/i.test(name)); } catch (_) {}
+    for (const list of names) {
+        for (const line of fs.readFileSync(path.join(folder, list), 'utf8').split(/\r?\n/)) {
+            const match = line.match(/^\s*([0-9a-f]{32})\s+\*?(.+?)\s*$/i);
+            if (!match) continue;
+            const file = path.resolve(folder, match[2].replace(/[\\/]+/g, path.sep));
+            if (!file.startsWith(root)) continue;
+            const name = path.basename(file);
+            try { files.push({ file, name, expected: match[1].toLowerCase(), size: fs.statSync(file).size }); }
+            catch (_) { missing.push(name); }
+        }
+    }
+    const progress = { doneBytes: 0, totalBytes: files.reduce((sum, entry) => sum + entry.size, 0), done: 0, total: files.length };
+    const damaged = [];
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    let told = 0;
+    let read = Date.now();
+    for (const entry of files) {
+        let actual = '';
+        try {
+            actual = md5OfFile(entry.file, bytes => {
+                progress.doneBytes += bytes;
+                if (gentle) Atomics.wait(pause, 0, 0, Math.min(200, Date.now() - read));
+                read = Date.now();
+                if (read - told >= 250) { told = read; onProgress({ ...progress }); }
+            });
+        } catch (_) {}
+        if (actual !== entry.expected) damaged.push(entry.name);
+        progress.done++;
+    }
+    onProgress({ ...progress });
+    return { checked: files.length, damaged, missing };
+}
+
 function execute(input) {
     const operation = String(input && input.operation || '');
     const dir = String(input && (input.dir || input.directory) || '');
@@ -197,6 +283,10 @@ function execute(input) {
     if (operation === 'scan-payload') {
         const files = payloadFiles(dir);
         return { files, archives: findArchives(dir), exePath: findGameExe(dir, input.gameName) || '' };
+    }
+    if (operation === 'verify-repack') return verifyRepack(dir);
+    if (operation === 'verify-install') {
+        return verifyInstall(dir, { gentle: input.gentle === true, onProgress: progress => parentPort.postMessage({ progress }) });
     }
     if (operation === 'directory-size') return { bytes: dirSizeBytes(dir, 0) };
     if (operation === 'delete-archive-sources') {

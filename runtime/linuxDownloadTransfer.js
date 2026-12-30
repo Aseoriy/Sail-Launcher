@@ -57,10 +57,10 @@ function fileName(response, url, fallback) {
 // `partial` names a file a paused download left in `directory`; the transfer continues it when the host
 // honours a byte range and starts that file over when it does not. `onTarget` learns the file name
 // before any byte is written, so a pause can record it.
-async function transfer({ url, fallback, headers = {}, directory, work, progress, maxSpeed = 0, partial = '', onTarget = () => {} }) {
+async function transfer({ url, fallback, headers = {}, directory, work, progress, maxSpeed = 0, partial = '', expected = 0, onTarget = () => {} }) {
     const controller = new AbortController();
     await work.setStop(() => controller.abort());
-    const timer = setTimeout(() => controller.abort(), 12 * 60 * 60 * 1000);
+    // No limit on how long it takes: a host that stops answering is caught by the 60-second timeout of the connection.
     try {
         // Pixeldrain's share URL has a fixed public file endpoint.
         const parsed = downloadUrl(url);
@@ -76,7 +76,7 @@ async function transfer({ url, fallback, headers = {}, directory, work, progress
         if (response.statusCode === 416) {
             // The part was already whole when the download paused.
             const whole = /^bytes \*\/(\d+)$/.exec(String(response.headers['content-range'] || '')); response.destroy();
-            if (!whole || Number(whole[1]) !== offset) throw Error('The file host refused to resume this part. Start the download again.');
+            if (!whole || Number(whole[1]) !== offset) throw Object.assign(Error('The file host refused to continue this part. Try again to download it from the start.'), { startOver: true });
             await onTarget(partial); await work.checkpoint(); return partialPath;
         }
         if (/text\/html|application\/xhtml|application\/json/i.test(String(response.headers['content-type'] || ''))) {
@@ -85,8 +85,9 @@ async function transfer({ url, fallback, headers = {}, directory, work, progress
         let start = 0, total = Number(response.headers['content-length']) || 0;
         if (response.statusCode === 206) {
             const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(String(response.headers['content-range'] || ''));
-            if (!range || Number(range[1]) !== offset) { response.destroy(); throw Error('The file host resumed at the wrong position. Start the download again.'); }
+            if (!range || Number(range[1]) !== offset) { response.destroy(); throw Object.assign(Error('The file host continued at the wrong place. Try again to download this part from the start.'), { startOver: true }); }
             start = offset; total = range[3] === '*' ? 0 : Number(range[3]);
+            if (expected && total && total !== expected) { response.destroy(); throw Object.assign(Error('This file changed on the file host. Try again to download it from the start.'), { startOver: true }); }
         }
         const free = fs.statfsSync(directory);
         if (total > LIMIT || total && free.bavail * free.bsize < total - start + 128 * 1024 ** 2) { response.destroy(); throw Error('Not enough free space for this download.'); }
@@ -108,7 +109,13 @@ async function transfer({ url, fallback, headers = {}, directory, work, progress
         if (!bytes || total && bytes !== total) throw Error('The downloaded file is incomplete.');
         await work.checkpoint();
         return target;
-    } finally { clearTimeout(timer); await work.setStop(null); }
+    } finally { await work.setStop(null); }
+}
+// The connection's fault, not the link's: trying again where it stopped can work.
+const BROKE_OFF = /^(?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ERR_STREAM_PREMATURE_CLOSE|EPROTO)$/;
+function brokeOff(error) {
+    return !!error && (BROKE_OFF.test(String(error.code || '')) || BROKE_OFF.test(String(error.cause?.code || ''))
+        || /stopped responding|DNS lookup timed out|downloaded file is incomplete|socket hang up|^aborted$|HTTP (?:429|5\d\d)\./i.test(String(error.message || '')));
 }
 async function resolverRequest(method, url, options, signal) {
     if (!['GET', 'POST', 'HEAD'].includes(method) || Buffer.byteLength(options.body || '') > 64 * 1024) throw Error('Invalid file-host request.');
@@ -121,4 +128,4 @@ async function resolverRequest(method, url, options, signal) {
         return { url: fetched.url.href, status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks).toString('utf8') };
     } finally { response.destroy(); }
 }
-module.exports = { transfer, downloadUrl, resolverRequest, BROWSER_UA };
+module.exports = { transfer, brokeOff, downloadUrl, responseFor, resolverRequest, BROWSER_UA };

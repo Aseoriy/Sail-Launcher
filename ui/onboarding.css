@@ -59,6 +59,7 @@ body .ob-root button:not(#obReset) {
     --ob-color: var(--ob-muted); --ob-radius: 8px;
     appearance: none; font: inherit; font-size: 13px; font-weight: 500; padding: 8px 12px; cursor: pointer; transition: color .18s, background-color .18s;
 }
+.ob-ghost[hidden] { display: none; }
 .ob-ghost:hover { --ob-color: var(--text-color); --ob-bg: color-mix(in srgb, var(--text-color) 8%, transparent); }
 .ob-root :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
@@ -214,14 +215,14 @@ body .ob-root button:not(#obReset) {
 
 /* Motion step */
 .ob-motion { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.ob-motion-card { --ob-radius: 12px; --ob-border: 1px solid var(--ob-line); --ob-bg: var(--ob-surface); --ob-color: var(--ob-muted); appearance: none; text-align: left; font: inherit; cursor: pointer; padding: 14px; transition: border-color .2s, background-color .2s, color .2s; }
+.ob-motion-card { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; --ob-radius: 12px; --ob-border: 1px solid var(--ob-line); --ob-bg: var(--ob-surface); --ob-color: var(--ob-muted); appearance: none; text-align: left; font: inherit; cursor: pointer; padding: 14px; transition: border-color .2s, background-color .2s, color .2s; }
 .ob-motion-card:hover { --ob-color: var(--text-color); }
 .ob-motion-card[aria-checked="true"] { --ob-border: 1px solid var(--accent); --ob-color: var(--text-color); --ob-bg: color-mix(in srgb, var(--accent) 12%, var(--card-bg)); }
-.ob-motion-stage { display: block; height: 34px; position: relative; margin-bottom: 10px; border-radius: 8px; background: color-mix(in srgb, var(--text-color) 6%, transparent); overflow: hidden; }
+.ob-motion-stage { display: block; flex: none; container-type: inline-size; height: 34px; position: relative; margin-bottom: 10px; border-radius: 8px; background: color-mix(in srgb, var(--text-color) 6%, transparent); overflow: hidden; }
 .ob-motion-dot { position: absolute; top: 9px; left: 10px; width: 16px; height: 16px; border-radius: 50%; background: var(--accent); }
-.ob-motion-card[data-mode="full"] .ob-motion-dot { animation: obDotFull 2.6s var(--ob-ease) infinite alternate; }
+.ob-motion-card[data-mode="full"] .ob-motion-dot { animation: obDotFull 1.5s ease-in-out infinite alternate; }
 .ob-motion-card[data-mode="calm"] .ob-motion-dot { animation: obDotCalm 1.6s ease-out infinite alternate; }
-@keyframes obDotFull { 0% { transform: translateX(0) scale(1); } 45% { transform: translateX(96px) scale(1.25, .8); } 70% { transform: translateX(118px) scale(.9); } 100% { transform: translateX(126px) scale(1); } }
+@keyframes obDotFull { from { transform: translateX(0); } to { transform: translateX(calc(100cqw - 36px)); } }
 @keyframes obDotCalm { from { opacity: .35; } to { opacity: 1; } }
 .ob-speed { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 14px; }
 .ob-speed output { font-variant-numeric: tabular-nums; font-size: 13px; font-weight: 700; min-width: 3.4ch; text-align: right; }

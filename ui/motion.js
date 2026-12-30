@@ -223,12 +223,24 @@
         return { element, image, layer, box, frame, inViewer, caption: inViewer ? null : captionOf(frame, image, box), radius: radius === '0px' ? '12px' : radius };
     }
 
-    // How far EASE has come at a moment (both 0 to 1).
-    function eased(moment) {
+    /**
+     * How long a picture takes and how softly it sets off. One that only grows in place moves with EASE. One that crosses
+     * the page (from a card at the bottom) would leap over 100 pixels from one frame to the next with that, which looks
+     * like missing frames, so it gets more time and a softer start.
+     */
+    function pace(from, to) {
+        const corners = [['left', 'top'], ['right', 'top'], ['left', 'bottom'], ['right', 'bottom']];
+        const crossed = Math.min(...corners.map(([x, y]) => Math.hypot(to[x] - from[x], to[y] - from[y])));
+        const far = Math.min(1, crossed / 400);
+        const blend = (near, distant) => near + (distant - near) * far;
+        return { time: Math.round(blend(TRAVEL_MS, 420)), curve: [blend(0.22, 0.25), blend(1, 0.45), blend(0.36, 0.35)] };
+    }
+    // How far a curve (x1, y1, x2; y2 is 1) has come at a moment (both 0 to 1).
+    function eased(moment, [x1, y1, x2]) {
         const curve = (t, a, b) => 3 * a * t * (1 - t) ** 2 + 3 * b * t * t * (1 - t) + t ** 3;
         let low = 0, high = 1;
-        for (let i = 0; i < 20; i++) { const middle = (low + high) / 2; if (curve(middle, 0.22, 0.36) < moment) low = middle; else high = middle; }
-        return curve(low, 1, 1);
+        for (let i = 0; i < 20; i++) { const middle = (low + high) / 2; if (curve(middle, x1, x2) < moment) low = middle; else high = middle; }
+        return curve(low, y1, 1);
     }
     const pixel = value => Math.round(value * devicePixelRatio) / devicePixelRatio;
     /**
@@ -236,19 +248,51 @@
      * the shade on it are smoothed one by one, which leaves a bright line that comes and goes.
      */
     function way(from, to, frameAt) {
-        return Array.from({ length: 97 }, (_, step) => {
-            const done = step === 96 ? 1 : eased(step / 96);
+        const { time, curve } = pace(from, to);
+        const steps = Math.round(time / 4); // enough for a screen with 240 pictures a second
+        return Array.from({ length: steps + 1 }, (_, step) => {
+            const done = step === steps ? 1 : eased(step / steps, curve);
             const [left, top, right, bottom] = ['left', 'top', 'right', 'bottom'].map(side => pixel(from[side] + (to[side] - from[side]) * done));
-            return { ...frameAt({ left, top, right, bottom }, done), offset: step / 96, easing: 'steps(1, end)' };
+            return { ...frameAt({ left, top, right, bottom }, done), offset: step / steps, easing: 'steps(1, end)' };
         });
     }
+    /**
+     * How a picture that covers its frame looks while the frame changes size: drawn once at its largest, then only
+     * scaled. Given a new size at every step, it would be drawn again each time, which a processor can't keep up with.
+     */
+    function coverWay(layer, from, to) {
+        if (!layer || layer.tagName !== 'IMG' || !layer.naturalWidth || layer.style.objectFit !== 'cover' || layer.style.filter.includes('blur(')) return null;
+        const place = /^([\d.]+)% ([\d.]+)%$/.exec(layer.style.objectPosition || '50% 50%');
+        if (!place) return null;
+        const [x, y] = [Number(place[1]) / 100, Number(place[2]) / 100];
+        // One pixel larger than the frame, so its smoothed edges stay outside.
+        const scaleFor = (width, height) => Math.max((width + 1) / layer.naturalWidth, (height + 1) / layer.naturalHeight);
+        const largest = Math.max(scaleFor(from.width, from.height), scaleFor(to.width, to.height));
+        const [width, height] = [layer.naturalWidth * largest, layer.naturalHeight * largest];
+        return { width, height, frames: way(from, to, ({ left, top, right, bottom }) => {
+            const scale = scaleFor(right - left, bottom - top) / largest;
+            return { transform: `translate(${(right - left - width * scale) * x}px, ${(bottom - top - height * scale) * y}px) scale(${scale})` };
+        }) };
+    }
+    /**
+     * Movement on top of the transform an element has of its own. Not with composite: 'add', which the graphics card
+     * can't do by itself: the element would be drawn again for every step, and going back to the library stuttered.
+     */
+    function onTopOf(element) {
+        const own = getComputedStyle(element).transform;
+        return movement => own === 'none' ? movement : `${own} ${movement}`;
+    }
     /** What is joined to the bottom of the picture (the Play bar) goes along with it. */
-    const follow = (run, part, from, to, home) => run.play(part, way(from, to, ({ bottom }) => ({ transform: `translateY(${bottom - pixel(home.bottom)}px)` })), TRAVEL_MS, { easing: 'linear', fill: 'forwards', composite: 'add' });
+    const follow = (run, part, from, to, home) => {
+        const moved = onTopOf(part);
+        return run.play(part, way(from, to, ({ bottom }) => ({ transform: moved(`translateY(${bottom - pixel(home.bottom)}px)`) })), pace(from, to).time, { easing: 'linear', fill: 'forwards' });
+    };
 
     /** Lets the picture travel over the page, then hands over to the real one at its new place. */
     function travel(run, start, end) {
         if (!start || !end || !(start.layer || end.layer)) return;
         const viewer = end.element.closest('.dl-screenshot-viewer');
+        const { time } = pace(start.box, end.box);
         const fromViewer = !!start.inViewer;
         const area = viewer || fromViewer ? { left: 0, top: 0, width: innerWidth, height: innerHeight } : (({ left, top, width, height }) => ({ left, top, width, height }))(scroller().getBoundingClientRect());
         area.left = pixel(area.left); area.top = pixel(area.top);
@@ -268,15 +312,30 @@
         (viewer || document.documentElement).append(stage);
         run.extras.push(stage);
         run.play(flight, way(start.box, end.box, ({ left, top, right, bottom }) => ({ transform: `translate(${left - area.left}px, ${top - area.top}px)`, width: `${right - left}px`, height: `${bottom - top}px` })),
-            TRAVEL_MS, { easing: 'linear', fill: 'forwards' });
+            time, { easing: 'linear', fill: 'forwards' });
         // Not a border radius: that cuts every layer by itself, and the picture shines through at the corners of its shade.
-        run.play(flight, [{ clipPath: `inset(0 round ${start.radius})` }, { clipPath: `inset(0 round ${end.radius})` }], TRAVEL_MS, { fill: 'forwards' });
-        if (start.layer && end.layer) run.play(end.layer, [{ opacity: 0 }, { opacity: 1 }], 200, { easing: 'ease', fill: 'both' });
-        if (captions && start.caption) run.play(start.caption, [{ opacity: 1 }, { opacity: 0 }], 130, { easing: 'ease', fill: 'both' });
+        run.play(flight, [{ clipPath: `inset(0 round ${start.radius})` }, { clipPath: `inset(0 round ${end.radius})` }], time, { fill: 'forwards' });
+        for (const layer of [start.layer, end.layer]) {
+            const cover = coverWay(layer, start.box, end.box);
+            if (!cover) continue;
+            Object.assign(layer.style, { inset: '0 auto auto 0', width: `${cover.width}px`, height: `${cover.height}px`, maxWidth: 'none', maxHeight: 'none',
+                objectFit: 'fill', transformOrigin: '0 0', willChange: 'transform' });
+            run.play(layer, cover.frames, time, { easing: 'linear', fill: 'forwards' });
+        }
+        // What has faded out or is covered is not drawn any more. By itself, because the fade would leave the graphics card with it.
+        const hideAfter = (layer, wait) => run.play(layer, [{ visibility: 'hidden' }, { visibility: 'hidden' }], time, { delay: wait, fill: 'forwards' });
+        if (start.layer && end.layer) {
+            run.play(end.layer, [{ opacity: 0 }, { opacity: 1 }], 200, { easing: 'ease', fill: 'both' });
+            if (end.layer.tagName === 'IMG' && end.layer.style.objectFit === 'fill') hideAfter(start.layer, 200);
+        }
+        if (captions && start.caption) {
+            run.play(start.caption, [{ opacity: 1 }, { opacity: 0 }], 130, { easing: 'ease', fill: 'both' });
+            hideAfter(start.caption, 130);
+        }
         if (captions && end.caption) run.play(end.caption, [{ opacity: 0 }, { opacity: 1 }], 220, { easing: 'ease', delay: 60, fill: 'both' });
         // The real picture waits until this one has arrived (a few pixels off, its title would show twice), and a large one until it has loaded.
         // For an icon that is the icon alone: the area around it comes in with the page.
-        const waiting = animate(end.frame, [{ opacity: 0 }, { opacity: 0 }], TRAVEL_MS * 0.92, { fill: 'forwards' });
+        const waiting = animate(end.frame, [{ opacity: 0 }, { opacity: 0 }], time * 0.92, { fill: 'forwards' });
         run.animations.push(waiting);
         const loaded = () => !viewer || !end.image || Promise.race([end.image.decode().catch(() => {}), new Promise(resolve => setTimeout(resolve, 4000))]);
         run.ends.push(waiting.finished.then(loaded).then(() => {
@@ -434,13 +493,17 @@
                     const options = { easing: ARRIVE_EASE, delay, fill: 'backwards' };
                     // What is joined to the picture (the Play bar) stays joined to it on the way.
                     if (end && joined(part, end.box)) {
-                        run.play(part, [{ opacity: 0, offset: 0 }], 200, { ...options, delay: CLEAR_MS });
+                        // On a long way the picture is narrow for longer; the bar waits until it nearly fits.
+                        run.play(part, [{ opacity: 0, offset: 0 }], 200, { ...options, delay: CLEAR_MS + pace(start.box, end.box).time - TRAVEL_MS });
                         follow(run, part, start.box, end.box, end.box);
                         return;
                     }
                     run.play(part, [{ opacity: 0, offset: 0 }], ARRIVE_MS, options);
                     // Where a picture is about to land, nothing moves.
-                    if (shift && !(end && part.contains(end.frame))) run.play(part, [{ transform: `translateY(${shift}px)` }, { transform: 'translateY(0)' }], ARRIVE_MS, { ...options, easing: EASE, composite: 'add' });
+                    if (shift && !(end && part.contains(end.frame))) {
+                        const moved = onTopOf(part);
+                        run.play(part, [{ transform: moved(`translateY(${shift}px)`) }, { transform: moved('translateY(0)') }], ARRIVE_MS, { ...options, easing: EASE });
+                    }
                 });
             }
         }
@@ -476,7 +539,7 @@
             animate(part, [{ transform: `translateY(${SHIFTS['page-down'][1]}px)` }, { transform: 'translateY(0)' }], ARRIVE_MS, options)
         ]);
         // Not the current run: travel() then leaves the end of the way out, which would show the picture.
-        const run = { animations, extras: [], ends: [] };
+        const run = { animations, extras: [], ends: [], old: [] };
         run.play = (element, frames, duration, more) => {
             const animation = animate(element, frames, duration, more);
             animations.push(animation);
@@ -669,9 +732,9 @@
                 if (from) Object.assign(start, from);
                 moves = [animate(element, [{ ...always, ...start }, { ...always, ...(now ? { ...open, opacity: style.opacity } : { ...shut, opacity: 0 }) }], now ? 260 : 200)];
             } else if (now) {
-                if (!element.getAnimations().length) moves = [animate(element, [{ opacity: 0 }, {}], 150, { easing: 'ease' }), animate(element, [{ transform: 'translateY(-6px)' }, { transform: 'translateY(0)' }], 180, { composite: 'add' })];
+                if (!element.getAnimations().length) moves = [animate(element, [{ opacity: 0 }, {}], 150, { easing: 'ease' }), animate(element, ['translateY(-6px)', 'translateY(0)'].map(onTopOf(element)).map(transform => ({ transform })), 180)];
             } else {
-                moves = [animate(element, [{}, { opacity: 0 }], 120, { easing: 'ease-in', fill: 'forwards' }), animate(element, [{ transform: 'translateY(0)' }, { transform: 'translateY(-4px)' }], 120, { easing: 'ease-in', fill: 'forwards', composite: 'add' })];
+                moves = [animate(element, [{}, { opacity: 0 }], 120, { easing: 'ease-in', fill: 'forwards' }), animate(element, ['translateY(0)', 'translateY(-4px)'].map(onTopOf(element)).map(transform => ({ transform })), 120, { easing: 'ease-in', fill: 'forwards' })];
             }
             const mine = moves;
             if (mine.length) Promise.all(mine.map(move => move.finished)).then(() => { if (moves === mine) { stop(); observer.takeRecords(); } }).catch(() => {});

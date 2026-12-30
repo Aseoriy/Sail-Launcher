@@ -30,10 +30,28 @@ function installer(selected, { fixtureRoot = null, expected = null, kind = 'inst
     const cwd = native.validateWorkingDirectory(path.dirname(executable.realPath), { fixtureRoot });
     return { kind, label: label || path.basename(executable.realPath), executable, cwd, argv: native.validateArgv(argv) };
 }
+// Inno Setup's silent switches, the same ones as on Windows. Z: is the whole file system in every Proton environment.
+function repackArguments(target, skipExtras) {
+    return ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOCANCEL', '/SP-', ...(skipExtras ? ['/NOICONS', '/TASKS='] : []),
+        '/DIR=Z:' + target.replace(/\//g, '\\')];
+}
+function repack(selected, { target, skipExtras = true, ...options }) {
+    const step = installer(selected, options), folder = native.validateWorkingDirectory(target, { fixtureRoot: options.fixtureRoot || null });
+    return { ...step, kind: 'repack', target: folder, skipExtras: skipExtras === true, argv: native.validateArgv(repackArguments(folder.realPath, skipExtras === true)) };
+}
+// Programs a silent repack must not start: a menu entry, its website, music, and a file check that waits to be closed
+// (Sail compares the files itself). An empty value tells Wine to leave them out.
+function repackOverrides(step) {
+    return ['winemenubuilder.exe', 'winebrowser.exe', 'winepulse.drv', 'winealsa.drv', 'wineoss.drv', 'quicksfv.exe',
+        ...(step.skipExtras ? ['dxwebsetup.exe', 'dxwsetup.exe', 'dxsetup.exe', 'vc_redist.x64.exe', 'vc_redist.x86.exe'] : [])].map(name => name + '=').join(';');
+}
 function validateStep(step, options = {}) {
-    if (!step || !['installer', 'visual-cpp', 'directx'].includes(step.kind) || typeof step.label !== 'string'
+    if (!step || !['installer', 'repack', 'visual-cpp', 'directx'].includes(step.kind) || typeof step.label !== 'string'
         || step.label.length > 200 || /[\u0000-\u001f\u007f]/.test(step.label)) throw Error('Invalid Windows installation step.');
-    if (step.kind !== 'installer') {
+    if (step.kind === 'repack') {
+        const target = native.validateWorkingDirectory(step.target?.realPath, { ...options, expected: step.target });
+        if (typeof step.skipExtras !== 'boolean' || JSON.stringify(step.argv) !== JSON.stringify(repackArguments(target.realPath, step.skipExtras))) throw Error('The repack installation changed.');
+    } else if (step.kind !== 'installer') {
         const known = step.officialRecipeId !== undefined ? officialRecipe(require('./prerequisitePackages').recipe(step.officialRecipeId))
             : bundledRecipe(step.executable?.realPath || '', step.executable);
         if (!known || known.kind !== step.kind || JSON.stringify(known.argv) !== JSON.stringify(step.argv)) throw Error('The prerequisite installation recipe changed.');
@@ -86,4 +104,4 @@ function discover({ executablePath, workingDirectory, fixtureRoot = null }) {
     candidates.sort((a, b) => a.kind.localeCompare(b.kind) || a.label.localeCompare(b.label) || a.executable.realPath.localeCompare(b.executable.realPath));
     return { candidates, issues, truncated };
 }
-module.exports = { recipe, officialRecipe, installer, validateStep, discover };
+module.exports = { recipe, officialRecipe, installer, repack, repackOverrides, validateStep, discover };
